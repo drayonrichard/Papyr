@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use Papyr in your research, please cite it using the metadata below."
+type: software
+title: "Papyr: End-to-End Platform for Systematic Literature Reviews, PDF-to-Markdown Conversion, and AI Scientific Synthesis"
+abstract: "Local-first web platform designed to manage the end-to-end lifecycle of Systematic Literature Reviews (SLR) and scientific mapping studies, featuring multi-aggregator academic discovery, local 0-token PDF-to-Markdown conversion, scientific coherence validation, and AI-assisted synthesis."
+authors:
+  - family-names: "Silva"
+    given-names: "Drayon R. M. D."
+    orcid: "https://orcid.org/0009-0008-0096-7576"
+repository-code: "https://github.com"
+url: "https://github.com"
+version: "1.0.0"
+date-released: "2026-12-07"
+license: "AGPL-3.0-or-later"
+keywords:
+  - "systematic-literature-review"
+  - "research-software"
+  - "pdf-to-markdown"
+  - "scientific-synthesis"
+  - "academic-discovery"
