@@ -1,14 +1,19 @@
-export const SESSION_EXPIRED_EVENT = 'sinteze:session-expired';
-export const SESSION_ACTIVE_EVENT = 'sinteze:session-active';
+export const SESSION_EXPIRED_EVENT = 'papyr:session-expired';
+export const SESSION_ACTIVE_EVENT = 'papyr:session-active';
 
 const CLIENT_HEADER_NAME = 'X-Requested-With';
-const CLIENT_HEADER_VALUE = 'SintezeSDLC';
+const CLIENT_HEADER_VALUE = 'Papyr';
+
+export type AIProviderId = 'gemini' | 'vertex' | 'openai' | 'anthropic' | 'openai_compatible';
 
 export interface LocalProviderStatus {
-  activeProvider: 'gemini' | 'openai' | 'anthropic' | 'local-mcp';
+  activeProvider: AIProviderId;
+  activeProviderLabel: string;
+  activeModel: string;
   configured: boolean;
-  authMode: 'server_env';
-  supportedFutureProviders: Array<'openai' | 'anthropic' | 'local-mcp'>;
+  missingFields: string[];
+  authMode: 'server_env' | 'local_file' | 'unconfigured';
+  supportedProviders: AIProviderId[];
 }
 
 export interface LocalSessionInitResult {
@@ -115,7 +120,6 @@ function classifyHtmlResponse(html: string): 'session_expired' | 'warmup' | 'gen
   if (
     sample.includes('cookie check') ||
     sample.includes('__cookie_check') ||
-    sample.includes('aistudio_auth') ||
     sample.includes('security cookie') ||
     sample.includes('action required to load your app') ||
     sample.includes('forbidden') ||
@@ -434,4 +438,61 @@ export async function safeFetchJson<T = Record<string, unknown>>(
     data: null,
     error: 'Não foi possível obter uma resposta JSON válida do servidor após múltiplas tentativas.',
   };
+}
+
+/**
+ * Authenticated binary fetch helper (used for chunked large-PDF transfers > 18 MB).
+ */
+export async function safeFetchBinary(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<{ ok: boolean; status: number; buffer?: ArrayBuffer; error?: string }> {
+  const needsSession = isApiRequest(input) && !isSessionBootstrapEndpoint(input);
+  let renewedOnce = false;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (needsSession && !hasUsableLocalToken()) {
+      const boot = await initLocalSession();
+      if (!boot.ok) {
+        return {
+          ok: false,
+          status: 401,
+          error: boot.error || SESSION_EXPIRED_MESSAGE,
+        };
+      }
+    }
+
+    const headers = new Headers(init?.headers);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/octet-stream');
+    }
+    const requestInit = buildRequestInit({ ...init, headers }, needsSession);
+
+    let res: Response;
+    try {
+      res = await fetch(input, requestInit);
+    } catch {
+      return { ok: false, status: 0, error: 'Erro de rede ao baixar bloco binário do PDF.' };
+    }
+
+    if (res.status === 401 && needsSession && !renewedOnce) {
+      renewedOnce = true;
+      clearLocalSessionToken();
+      const renewed = await initLocalSession(true);
+      if (renewed.ok) continue;
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: `Falha ao baixar bloco binário do PDF (HTTP ${res.status}).`,
+      };
+    }
+
+    const buffer = await res.arrayBuffer();
+    return { ok: true, status: res.status, buffer };
+  }
+
+  return { ok: false, status: 0, error: 'Não foi possível baixar o arquivo PDF em blocos.' };
 }

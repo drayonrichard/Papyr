@@ -2,7 +2,7 @@ import React, { useRef, useState, useEffect } from 'react';
 import {
   X,
   ExternalLink,
-  Upload,
+  Download,
   RefreshCw,
   Check,
   AlertCircle,
@@ -12,11 +12,15 @@ import {
   CheckCircle2,
   MinusCircle,
   XCircle,
+  ShieldCheck,
+  Award,
+  Eye,
 } from 'lucide-react';
 import type { ArticleRecord, DiscussionScope, ValidationVerdict } from '../types';
 import { sanitizeExternalHref } from '../utils/sheetParser';
 import {
   INVARIANT_SECTION_LABELS,
+  formatCoherenceStatusLabel,
   formatContentSourceLabel,
   formatEvidenceSectionLabel,
   formatVerdictLabel,
@@ -27,7 +31,6 @@ interface ArticleDrawerProps {
   article: ArticleRecord | null;
   onClose: () => void;
   onUpdateArticle: (id: string, patch: Partial<ArticleRecord>) => void;
-  onUploadManualPdf: (article: ArticleRecord, file: File) => void;
   onScrapeAndAnalyze: (article: ArticleRecord) => Promise<void>;
   onAnalyzeOnly: (
     article: ArticleRecord,
@@ -36,46 +39,44 @@ interface ArticleDrawerProps {
   ) => Promise<void>;
   onValidateQuestions?: (article: ArticleRecord) => Promise<void>;
   hasActiveValidationQuestions?: boolean;
+  onOpenRawViewer?: (article: ArticleRecord) => void;
+  onExtractSectionsFromRaw?: (article: ArticleRecord) => Promise<void>;
+  onGoToDownload?: () => void;
 }
 
 export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
   article,
   onClose,
   onUpdateArticle,
-  onUploadManualPdf,
   onScrapeAndAnalyze,
   onAnalyzeOnly,
   onValidateQuestions,
   hasActiveValidationQuestions = false,
+  onOpenRawViewer,
+  onExtractSectionsFromRaw,
+  onGoToDownload,
 }) => {
   const { lang, pick } = useI18n();
-  const [draftConclusion, setDraftConclusion] = useState('');
-  const [draftMethodology, setDraftMethodology] = useState('');
-  const [draftResume, setDraftResume] = useState('');
-  const [showExtraSections, setShowExtraSections] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
-  const pdfInputRef = useRef<HTMLInputElement>(null);
   const openArticleIdRef = useRef<string | null>(null);
   openArticleIdRef.current = article?.id ?? null;
 
   useEffect(() => {
     if (article) {
-      setDraftConclusion(article.conclusionText || '');
-      setDraftMethodology(article.methodologyText || '');
-      setDraftResume(article.resumeText || '');
       setDrawerError(null);
     }
-  }, [article?.id, article?.conclusionText, article?.methodologyText, article?.resumeText]);
+  }, [article?.id]);
 
   if (!article) return null;
 
   const safeOriginalUrl = sanitizeExternalHref(article.url || article.doi);
   const safeResolvedUrl = sanitizeExternalHref(article.resolvedUrl);
-  const isUploadingPdf = article.scrapeStatus === 'uploading_pdf';
   const isBusy =
+    article.scrapeStatus === 'downloading' ||
     article.scrapeStatus === 'uploading_pdf' ||
     article.scrapeStatus === 'scraping' ||
-    article.scrapeStatus === 'analyzing';
+    article.scrapeStatus === 'analyzing' ||
+    article.questionValidation?.status === 'validating';
 
   const scopeFullLabels: Record<DiscussionScope, string> = {
     broader_discussion: pick(
@@ -92,42 +93,17 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
     ),
   };
 
-  const handleUploadPdf = (file?: File) => {
-    if (!file) return;
-    setDrawerError(null);
-    if (pdfInputRef.current) pdfInputRef.current.value = '';
-    onUploadManualPdf(article, file);
-  };
-
-  const handleRunManualAnalysis = async () => {
+  const handleRunAnalysisFromSaved = async () => {
     const targetId = article.id;
     setDrawerError(null);
-    const trimmed = draftConclusion.trim();
-    if (trimmed.length < 40) {
-      setDrawerError(
-        pick(
-          'Cole pelo menos 40 caracteres da seção de conclusão antes de analisar.',
-          'Paste at least 40 characters of the conclusion section before analyzing.'
-        )
-      );
-      return;
-    }
     try {
-      onUpdateArticle(targetId, {
-        conclusionText: trimmed,
-        contentSource:
-          article.contentSource === 'none' || article.contentSource === 'abstract_only'
-            ? 'manual_text'
-            : article.contentSource,
-        scrapeNote: 'Conclusion entered/edited manually by the researcher.',
-      });
-      await onAnalyzeOnly(article, trimmed);
+      await onScrapeAndAnalyze(article);
     } catch (err) {
       if (openArticleIdRef.current === targetId) {
         setDrawerError(
           err instanceof Error
             ? err.message
-            : pick('Erro ao analisar conclusão.', 'Failed to analyze conclusion.')
+            : pick('Erro ao analisar artigo.', 'Failed to analyze article.')
         );
       }
     }
@@ -163,11 +139,6 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
     }
   };
 
-  const handleRetryScrape = async () => {
-    setDrawerError(null);
-    await onScrapeAndAnalyze(article);
-  };
-
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-[#0F172A]/30">
       <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
@@ -183,6 +154,22 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
               </span>
               <span aria-hidden="true">·</span>
               <span>{formatContentSourceLabel(article.contentSource, lang)}</span>
+              {typeof article.citationCount === 'number' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {article.citationCount} {pick('citações', 'citations')}
+                  </span>
+                </>
+              )}
+              {article.scoreBreakdown && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-semibold text-[#1D4ED8]">
+                    Score {article.scoreBreakdown.totalScore}/100
+                  </span>
+                </>
+              )}
             </div>
             <h2 className="mt-1 text-base font-semibold text-[#0F172A] leading-snug">
               {article.title}
@@ -204,7 +191,7 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
 
         {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-          {/* Quick Links & Retry */}
+          {/* Quick Links & Actions */}
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E2E8F0]">
             <div className="flex flex-wrap items-center gap-4 text-xs">
               {safeOriginalUrl && (
@@ -234,15 +221,30 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
               )}
             </div>
 
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={handleRetryScrape}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />
-              {pick('Raspar e Analisar', 'Scrape & Analyze')}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleRunAnalysisFromSaved}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap"
+              >
+                <Sparkles className={`w-3.5 h-3.5 ${article.scrapeStatus === 'analyzing' ? 'animate-spin' : ''}`} />
+                {article.scrapeStatus === 'analyzing'
+                  ? pick('Analisando (EN)...', 'Analyzing (EN)...')
+                  : pick('Analisar e Classificar', 'Analyze & Classify')}
+              </button>
+              {article.abstract && article.scrapeStatus === 'paywall' && !article.rawDownloaded && (
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={handleAnalyzeWithAbstractFallback}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  {pick('Usar Abstract da Planilha', 'Use Sheet Abstract')}
+                </button>
+              )}
+            </div>
           </div>
 
           {article.scrapeNote && (
@@ -266,149 +268,99 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
             </div>
           )}
 
-          {/* Paywall / Manual Conclusion Input */}
-          <section className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-[#0F172A]">
-                {pick('Texto da Conclusão', 'Conclusion Text')}
-              </h3>
-              <div className="flex items-center gap-2">
-                <input
-                  ref={pdfInputRef}
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  className="hidden"
-                  onChange={(e) => handleUploadPdf(e.target.files?.[0])}
-                />
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => pdfInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1D4ED8] border border-[#BFDBFE] bg-[#EFF6FF] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  {isUploadingPdf
-                    ? pick('Lendo PDF...', 'Reading PDF...')
-                    : pick('Enviar PDF Local', 'Upload Local PDF')}
-                </button>
-              </div>
-            </div>
-
-            <textarea
-              rows={7}
-              value={draftConclusion}
-              onChange={(e) => setDraftConclusion(e.target.value)}
-              placeholder={pick(
-                'A conclusão raspada aparecerá aqui. Caso o artigo esteja atrás de paywall, envie o PDF acima ou cole o texto da seção Conclusion diretamente aqui...',
-                'The scraped conclusion will appear here. If the paper is behind a paywall, upload the PDF above or paste the Conclusion section directly here...'
-              )}
-              className="w-full p-3 text-xs leading-relaxed text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]/20 focus:border-[#1D4ED8]"
-            />
-
-            {/* Optional Methodology & Resume Sections for the Question Validator (section names stay in English) */}
-            <div className="pt-1">
-              <button
-                type="button"
-                onClick={() => setShowExtraSections((prev) => !prev)}
-                className="text-xs font-medium text-[#475569] hover:text-[#1D4ED8] transition-colors"
-              >
-                {showExtraSections
-                  ? pick(
-                      'Ocultar seções Methodology e Resume',
-                      'Hide Methodology and Resume sections'
-                    )
-                  : pick(
-                      `Editar/inspecionar Methodology e Resume (${
-                        draftMethodology.trim() ? 'Methodology ✓' : 'Methodology vazio'
-                      } · ${draftResume.trim() ? 'Resume ✓' : 'Resume vazio'})`,
-                      `Edit/inspect Methodology & Resume (${
-                        draftMethodology.trim() ? 'Methodology ✓' : 'Methodology empty'
-                      } · ${draftResume.trim() ? 'Resume ✓' : 'Resume empty'})`
-                    )}
-              </button>
-
-              {showExtraSections && (
-                <div className="mt-2.5 space-y-3 pt-3 border-t border-[#E2E8F0]">
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-[#334155]">
-                      Methodology{' '}
-                      <span className="font-normal text-[#64748B]">
-                        {pick('(extraída ou colada)', '(extracted or pasted)')}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={4}
-                      value={draftMethodology}
-                      onChange={(e) => setDraftMethodology(e.target.value)}
-                      onBlur={() =>
-                        onUpdateArticle(article.id, {
-                          methodologyText: draftMethodology.trim() || undefined,
-                        })
-                      }
-                      placeholder={pick(
-                        'Seção Methodology extraída do PDF/HTML ou colada manualmente para o Validador de Perguntas...',
-                        'Methodology section extracted from PDF/HTML or pasted manually for the Question Validator...'
-                      )}
-                      className="w-full p-2.5 text-xs leading-relaxed text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md focus:bg-white focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-medium text-[#334155]">
-                      Resume{' '}
-                      <span className="font-normal text-[#64748B]">
-                        {pick('(extraída ou colada)', '(extracted or pasted)')}
-                      </span>
-                    </label>
-                    <textarea
-                      rows={4}
-                      value={draftResume}
-                      onChange={(e) => setDraftResume(e.target.value)}
-                      onBlur={() =>
-                        onUpdateArticle(article.id, {
-                          resumeText: draftResume.trim() || undefined,
-                        })
-                      }
-                      placeholder={pick(
-                        'Seção Resume / visão geral extraída do PDF/HTML ou colada manualmente...',
-                        'Resume / executive overview extracted from PDF/HTML or pasted manually...'
-                      )}
-                      className="w-full p-2.5 text-xs leading-relaxed text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md focus:bg-white focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
+          {/* Compact Saved File Card with View PDF/.MD action */}
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5 space-y-2.5 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={isBusy || draftConclusion.trim().length < 40}
-                  onClick={handleRunManualAnalysis}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  {article.scrapeStatus === 'analyzing'
-                    ? pick('Analisando (EN)...', 'Analyzing (EN)...')
-                    : pick('Analisar e Classificar', 'Analyze & Classify')}
-                </button>
-                {article.abstract && article.scrapeStatus === 'paywall' && (
+              <div className="space-y-0.5 min-w-0">
+                <p className="font-semibold text-[#0F172A]">
+                  {article.rawDownloaded
+                    ? pick(
+                        'Arquivo .MD / PDF salvo localmente (Etapa 2)',
+                        'Structured .MD / PDF saved locally (Stage 2)'
+                      )
+                    : pick(
+                        'Arquivo PDF / .MD ainda não baixado na Etapa 2',
+                        'PDF / .MD file not yet downloaded in Stage 2'
+                      )}
+                </p>
+                {article.rawDownloaded ? (
+                  <p className="text-[#475569] font-mono tabular-nums">
+                    {article.rawHasPdf
+                      ? `PDF ${
+                          article.rawPdfBytes
+                            ? `(${(article.rawPdfBytes / 1024).toFixed(0)} KB)`
+                            : ''
+                        } + .MD`
+                      : pick('Markdown (.md)', 'Markdown (.md)')}
+                    {typeof (article.rawMarkdownLength ?? article.rawTextLength) === 'number' &&
+                    (article.rawMarkdownLength ?? article.rawTextLength ?? 0) > 0
+                      ? ` · ${(article.rawMarkdownLength ?? article.rawTextLength ?? 0).toLocaleString()} chars`
+                      : ''}
+                    {article.rawDiagnostics?.pageCount
+                      ? ` · ${article.rawDiagnostics.pageCount}p`
+                      : ''}
+                    {typeof article.rawDiagnostics?.headingCount === 'number'
+                      ? ` · ${article.rawDiagnostics.headingCount} ${pick('títulos', 'headings')}`
+                      : ''}
+                  </p>
+                ) : (
+                  <p className="text-[#64748B]">
+                    {pick(
+                      'Baixe ou envie o PDF deste artigo na Etapa 2 para visualizar o PDF/.MD e extrair as seções automaticamente durante a validação.',
+                      'Download or upload this paper’s PDF in Stage 2 to inspect the PDF/.MD and automatically extract sections during validation.'
+                    )}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {article.rawDownloaded && onOpenRawViewer && (
                   <button
                     type="button"
-                    disabled={isBusy}
-                    onClick={handleAnalyzeWithAbstractFallback}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap"
+                    onClick={() => onOpenRawViewer(article)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F1F5F9] transition-colors whitespace-nowrap shrink-0"
                   >
-                    <FileText className="w-3.5 h-3.5" />
-                    {pick('Usar Abstract da Planilha', 'Use Sheet Abstract')}
+                    <Eye className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                    {pick('Ver PDF/.MD', 'View PDF/.MD')}
+                  </button>
+                )}
+                {!article.rawDownloaded && onGoToDownload && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onGoToDownload();
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#1D4ED8] border border-[#BFDBFE] bg-[#EFF6FF] rounded-md hover:bg-[#DBEAFE] transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {pick('Ir para 2. Baixar Artigos', 'Go to 2. Download Articles')}
                   </button>
                 )}
               </div>
-              <span className="text-xs font-mono tabular-nums text-[#64748B]">
-                {draftConclusion.length} {pick('caracteres', 'characters')}
-              </span>
             </div>
-          </section>
+
+            {article.rawDownloaded &&
+              (article.rawDiagnostics?.integrityStatus === 'corrupted_encoding' ||
+                article.rawDiagnostics?.integrityStatus === 'scanned_or_empty') &&
+              article.markdownSource !== 'hybrid_ai' &&
+              article.markdownSource !== 'ai_multimodal' && (
+                <div className="flex items-start gap-2 pt-2 border-t border-[#FDE68A] text-[#92400E]">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#B45309]" />
+                  <span>
+                    {article.rawDiagnostics.integrityStatus === 'corrupted_encoding'
+                      ? pick(
+                          `Camada de texto do PDF com fonte/encoding corrompido (${article.rawDiagnostics.corruptedGlyphCount} glifos inválidos). Durante a validação, o PDF original preservado será refinado para .MD automaticamente.`,
+                          `PDF text layer has corrupted font encoding (${article.rawDiagnostics.corruptedGlyphCount} broken glyphs). During validation, the preserved original PDF will be refined into .MD automatically.`
+                        )
+                      : pick(
+                          'PDF escaneado ou sem camada de texto extraível. Durante a validação, o PDF original preservado será refinado para .MD automaticamente.',
+                          'Scanned PDF or empty text layer. During validation, the preserved original PDF will be refined into .MD automatically.'
+                        )}
+                  </span>
+                </div>
+              )}
+          </div>
 
           {/* AI Extraction & Classification Output (strictly in English) */}
           {article.analysis && (
@@ -562,7 +514,7 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
               {article.analysis.tableSignals.length > 0 && (
                 <div>
                   <h4 className="text-xs font-semibold text-[#475569] mb-2">
-                    {pick('Impacto na Tabela A1–A10', 'Impact on Table A1–A10')}
+                    {pick('Impacto na Tabela Sintetizada', 'Impact on Synthesized Table')}
                   </h4>
                   <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-md">
                     {article.analysis.tableSignals.map((sig, idx) => (
@@ -621,13 +573,16 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
             </section>
           )}
 
-          {/* Generic Question Validator Results Block (article section names remain strictly in English) */}
-          {(article.questionValidation || hasActiveValidationQuestions) && (
-            <section className="pt-5 border-t border-[#E2E8F0] space-y-3">
+          {/* Unified Validator Results: Paper Score + Scientific Coherence + Custom Questions */}
+          {(article.questionValidation || article.scoreBreakdown || hasActiveValidationQuestions) && (
+            <section className="pt-5 border-t border-[#E2E8F0] space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-[#0F172A]">
-                    {pick('Validação de Perguntas Personalizadas', 'Custom Question Validation')}
+                    {pick(
+                      'Validador Unificado: Perguntas, Coerência e Pontuação',
+                      'Unified Validator: Questions, Coherence & Score'
+                    )}
                   </h3>
                   {article.questionValidation?.fieldsEvaluated &&
                     article.questionValidation.fieldsEvaluated.length > 0 && (
@@ -647,17 +602,7 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
                     type="button"
                     disabled={article.questionValidation?.status === 'validating'}
                     onClick={() => {
-                      onUpdateArticle(article.id, {
-                        conclusionText: draftConclusion.trim(),
-                        methodologyText: draftMethodology.trim() || undefined,
-                        resumeText: draftResume.trim() || undefined,
-                      });
-                      void onValidateQuestions({
-                        ...article,
-                        conclusionText: draftConclusion.trim(),
-                        methodologyText: draftMethodology.trim() || undefined,
-                        resumeText: draftResume.trim() || undefined,
-                      });
+                      void onValidateQuestions(article);
                     }}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap"
                   >
@@ -668,12 +613,136 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
                     />
                     {article.questionValidation?.status === 'validating'
                       ? pick('Validando...', 'Validating...')
-                      : article.questionValidation?.answers?.length
-                      ? pick('Revalidar Perguntas', 'Revalidate Questions')
-                      : pick('Validar Perguntas', 'Validate Questions')}
+                      : article.questionValidation?.answers?.length ||
+                        article.questionValidation?.coherence
+                      ? pick('Revalidar Artigo', 'Revalidate Paper')
+                      : pick('Validar Artigo', 'Validate Paper')}
                   </button>
                 )}
               </div>
+
+              {/* Transparent 0-100 Composite Paper Score Card */}
+              {article.scoreBreakdown && (
+                <div className="p-3.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                  <div>
+                    <p className="text-[#64748B] flex items-center gap-1">
+                      <Award className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                      {pick('Score Final', 'Composite Score')}
+                    </p>
+                    <p className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-[#1D4ED8]">
+                      {article.scoreBreakdown.totalScore}
+                      <span className="text-xs font-normal text-[#64748B]">/100</span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[#64748B]">
+                      {pick('Perguntas', 'Questions')} ({article.scoreBreakdown.effectiveWeights.questionsWeight}%)
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-[#0F172A]">
+                      {article.scoreBreakdown.questionsScore !== null
+                        ? `${article.scoreBreakdown.questionsScore}/100`
+                        : '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[#64748B]">
+                      {pick('Coerência', 'Coherence')} ({article.scoreBreakdown.effectiveWeights.coherenceWeight}%)
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-[#0F172A]">
+                      {article.scoreBreakdown.coherenceScore !== null
+                        ? `${article.scoreBreakdown.coherenceScore}/100`
+                        : '—'}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[#64748B]">
+                      {pick('Citações', 'Citations')} ({article.scoreBreakdown.effectiveWeights.citationsWeight}%)
+                    </p>
+                    <p className="mt-0.5 text-sm font-semibold font-mono tabular-nums text-[#0F172A]">
+                      {article.scoreBreakdown.citationScore !== null
+                        ? `${article.scoreBreakdown.citationScore}/100 (${article.scoreBreakdown.citationCountUsed ?? 0})`
+                        : '—'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Scientific Coherence Evaluation */}
+              {article.questionValidation?.coherence && (
+                <div className="border border-[#E2E8F0] rounded-md divide-y divide-[#E2E8F0]">
+                  <div className="p-3.5 bg-[#F8FAFC] flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-[#0F172A] flex items-center gap-1.5">
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                        {pick('Auditoria de Coerência Científica', 'Scientific Coherence Audit')}
+                      </p>
+                      <p className="mt-1 text-xs text-[#334155] leading-relaxed">
+                        {article.questionValidation.coherence.overallSummary}
+                      </p>
+                    </div>
+                    <span
+                      className={`text-xs font-semibold whitespace-nowrap shrink-0 ${
+                        article.questionValidation.coherence.overallStatus === 'coherent'
+                          ? 'text-[#15803D]'
+                          : article.questionValidation.coherence.overallStatus === 'partial'
+                          ? 'text-[#B45309]'
+                          : 'text-[#B91C1C]'
+                      }`}
+                    >
+                      {formatCoherenceStatusLabel(
+                        article.questionValidation.coherence.overallStatus,
+                        lang
+                      )}
+                    </span>
+                  </div>
+
+                  {article.questionValidation.coherence.dimensions.map((dim) => (
+                    <div key={dim.criterionId} className="p-3 text-xs space-y-1.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="font-medium text-[#0F172A]">
+                          <span className="font-mono font-semibold mr-1.5">{dim.code}</span>
+                          {dim.label}
+                        </span>
+                        <span
+                          className={`font-semibold whitespace-nowrap shrink-0 ${
+                            dim.status === 'coherent'
+                              ? 'text-[#15803D]'
+                              : dim.status === 'partial'
+                              ? 'text-[#B45309]'
+                              : 'text-[#B91C1C]'
+                          }`}
+                        >
+                          {formatCoherenceStatusLabel(dim.status, lang)}
+                        </span>
+                      </div>
+                      <p className="text-[#475569] leading-relaxed">{dim.justification}</p>
+                      {dim.evidenceQuote && (
+                        <blockquote className="p-2 text-[11px] italic text-[#334155] bg-[#F8FAFC] border border-[#E2E8F0] rounded">
+                          "{dim.evidenceQuote}"
+                          {dim.evidenceSection && dim.evidenceSection !== 'none' && (
+                            <span className="not-italic text-[#64748B] ml-1">
+                              — {formatEvidenceSectionLabel(dim.evidenceSection, lang)}
+                            </span>
+                          )}
+                        </blockquote>
+                      )}
+                    </div>
+                  ))}
+
+                  {article.questionValidation.coherence.coherenceGaps.length > 0 && (
+                    <div className="p-3 bg-[#FFFBEB] text-xs space-y-1">
+                      <p className="font-semibold text-[#92400E]">
+                        {pick('Lacunas de coerência identificadas:', 'Identified coherence gaps:')}
+                      </p>
+                      <ul className="list-disc pl-4 text-[#92400E] space-y-0.5">
+                        {article.questionValidation.coherence.coherenceGaps.map((gap, i) => (
+                          <li key={i}>{gap}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {article.questionValidation?.status === 'error' &&
                 article.questionValidation.errorNote && (
@@ -749,12 +818,14 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
                   })}
                 </div>
               ) : (
-                <p className="text-xs text-[#64748B]">
-                  {pick(
-                    'Este artigo ainda não foi avaliado no Validador de Perguntas.',
-                    'This article has not been evaluated in the Question Validator yet.'
-                  )}
-                </p>
+                !article.questionValidation?.coherence && (
+                  <p className="text-xs text-[#64748B]">
+                    {pick(
+                      'Este artigo ainda não foi avaliado no Validador Unificado.',
+                      'This article has not been evaluated in the Unified Validator yet.'
+                    )}
+                  </p>
+                )
               )}
             </section>
           )}
