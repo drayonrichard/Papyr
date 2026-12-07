@@ -1,0 +1,199 @@
+# Papyr
+
+**Systematic Literature Review, Academic Discovery, PDF-to-Markdown (`.MD`) Conversion & AI Scientific Synthesis**
+
+🌐 **Language / Idioma:** **[English](./README.md)** · **[Português (PT-BR)](./README.pt-BR.md)**
+
+**Repository:** [https://github.com/drayonrichard/Papyr](https://github.com/drayonrichard/Papyr) · **Author:** Drayon R. M. D. Silva
+
+---
+
+> You are viewing the **English** documentation. Switch to **[Português (PT-BR)](./README.pt-BR.md)** or expand the Portuguese section at the bottom of this page.
+
+---
+
+## Table of Contents
+
+1. [Overview](#1-overview)
+2. [Key Features](#2-key-features)
+3. [Installation & Setup](#3-installation--setup)
+4. [Quick Usability Guide (4-Stage Workflow)](#4-quick-usability-guide-4-stage-workflow)
+5. [Storage, Backups & Security](#5-storage-backups--security)
+6. [Available Scripts](#6-available-scripts)
+7. [Versão em Português](#7-versão-em-português)
+
+---
+
+## 1. Overview
+
+**Papyr** is a local-first web platform designed to manage the end-to-end lifecycle of **Systematic Literature Reviews (SLR)** and scientific mapping studies:
+
+1. **Academic Discovery & Import:** Search across multiple scholarly aggregators, run bidirectional snowballing, or import from Google Sheets, local CSVs, and batch PDFs.
+2. **Full-Text Collection & Structural Conversion:** Automatically resolve Open Access PDFs and convert them locally (0 tokens) into clean, link-free structural Markdown (`.MD`) with LaTeX/KaTeX formula normalization and optional page-level multimodal AI refinement.
+3. **Inspection, Validation & Scoring:** Evaluate papers against custom research questions, scientific coherence criteria, and citation impact.
+4. **Scientific Synthesis & Reporting:** Extract analytical frameworks from base PDFs, build custom synthesis tables/boards or McLuhan's Tetrad, and export reports in Markdown (`.md`) and CSV.
+
+---
+
+## 2. Key Features
+
+- **Unified Academic Search & Snowballing:** Integrated queries across **OpenAlex**, **Crossref**, **arXiv**, **DBLP**, **Semantic Scholar**, and **CORE**, featuring automatic DOI/title deduplication and bidirectional *snowballing* (backward references and forward citations).
+- **High-Integrity PDF → Markdown (`.MD`) Pipeline:**
+  - Automatic Open Access resolution (*arXiv*, *HAL*, *Europe PMC*, *OpenReview*, *ACL Anthology*, *DOI*).
+  - Local 0-token PDF-to-Markdown conversion that strips 100% of spurious links and normalizes LaTeX math delimiters (`$...$` and `$$...$$`).
+  - Automatic detection of pages containing figures, complex tables, dense formulas, or corrupted font encodings for selective 1-page-at-a-time multimodal AI refinement.
+- **Unified Scientific Validator:**
+  - Select which article sections to evaluate (*Title*, *Abstract*, *Keywords*, *Introduction*, *Methodology*, *Results*, *Resume*, *Conclusion*) with automatic on-demand section extraction from the saved file.
+  - Simultaneous evaluation of **Research Questions** (*Yes / Partial / No* + verbatim evidence quotes) and **Scientific Coherence Criteria**.
+  - **Composite Score (0–100)** combining configurable weights for Research Questions, Scientific Coherence, and Citations.
+- **Synthesis Studio & Exports:**
+  - Extract analytical dimensions from reference **Base PDFs**.
+  - Build custom synthesis views (Tables and Boards) or use the **Structured Synthesis (McLuhan's Tetrad + Synthesized Table)** template.
+  - Export complete reports in **Markdown (`.md`)** and **CSV** (filtering by *Validated Only* or *All Articles*).
+
+---
+
+## 3. Installation & Setup
+
+### Prerequisites
+- **Node.js** `v20+` (or **Bun** `v1.1+`)
+- **npm** (included with Node.js)
+
+### Step 1: Clone the repository and install dependencies
+
+```bash
+git clone https://github.com/drayonrichard/Papyr.git
+cd Papyr
+npm install
+```
+
+### Step 2: Configure environment variables (`.env`)
+
+Copy `.env.example` to `.env` in the project root:
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and configure your variables:
+
+```env
+# Default HTTP server port (default: 15547)
+PORT=15547
+
+# Gemini API key (read strictly on the backend, never exposed to the browser)
+GEMINI_API_KEY=your_gemini_api_key_here
+
+# Contact email for OpenAlex and Crossref Polite Pool headers (recommended)
+ACADEMIC_API_EMAIL=your_email@domain.com
+
+# Optional server-side keys for dedicated aggregator quotas:
+OPENALEX_API_KEY=
+SEMANTIC_SCHOLAR_API_KEY=
+CORE_API_KEY=
+```
+
+> **Tip:** You can start the server before setting `GEMINI_API_KEY`. The initial setup screen in Papyr dynamically reloads `.env` when you click **"Verify & Unlock Gemini"** without requiring a terminal restart, or lets you continue in **0-Token Local Mode** for discovery and PDF downloading.
+
+### Step 3: Start the application
+
+```bash
+npm run dev
+```
+
+Open in your browser:
+**[http://localhost:15547](http://localhost:15547)**
+
+---
+
+## 4. Quick Usability Guide (4-Stage Workflow)
+
+### Stage 0 — Initial Setup & First Project Creation
+1. When opening Papyr for the first time, click **"Verify & Unlock Gemini"** in **Step 1** to validate your `.env` key (or enable *0-token Local Mode*).
+2. In **Step 2**, choose your project template:
+   - **Open Research:** General systematic reviews with custom synthesis views in Synthesis Studio.
+   - **Structured Synthesis (Tetrad + Table):** Adds dedicated views for McLuhan's Tetrad quadrants and Synthesized Points Table.
+3. Enter your **Project Name**, **Research Topic**, and **Scientific Objective** (you can rename or edit these anytime by clicking the **Edit** pencil icon in the sidebar or top header).
+
+### Stage 1 — Discovery & Import
+- **Academic Search:** Search by keywords, filter by publication year, venue, or Open Access, and add selected papers to your project. Click **Snowballing** on any paper to explore backward references or forward citations.
+- **Google Sheets / Local CSV / Batch PDFs:** Import public Google Sheets (with subsheet/tab selection), local CSV files, or drag-and-drop multiple PDFs at once.
+
+### Stage 2 — Download Articles (OA + PDFs)
+- Click **"Download Pending (Raw)"** to automatically locate and download Open Access PDFs and generate structural Markdown (`.MD`) locally with zero token usage.
+- For paywalled papers, upload the PDF manually using the **"Upload PDF"** button on the corresponding row.
+- Click **"View PDF / .MD"** to inspect the original PDF side-by-side with the rendered Markdown (with KaTeX math) and raw `.md` source, or trigger selective AI refinement on visual/formula pages.
+
+### Stage 3 — Inspect, Validate & Score
+1. **Analyzed Sections:** Select which sections of the article to evaluate (*Title*, *Abstract*, *Introduction*, *Methodology*, *Results*, *Conclusion*, etc.). Papyr automatically extracts the selected sections from the saved document.
+2. **Questions & Coherence:** Configure your research questions, scientific coherence criteria, scoring weights, and desired Gemini model.
+3. **Run Validation:** Click **"Validate All"** (or validate single articles). Click any article row to open the inspection drawer with evidence quotes and reviewer notes.
+
+### Stage 4 — Synthesis Studio & Report Export
+- Once **at least 1 article** is downloaded and validated, **4. Synthesis Studio** and **Export Report** unlock automatically.
+- In **Synthesis Studio**, upload reference base PDFs to extract analytical dimensions or synthesize custom comparative tables and boards.
+- In **Export Report**, choose the export scope (**Validated Only** or **All Articles**) and download your reports in **Markdown (`.md`)** or **CSV**.
+
+---
+
+## 5. Storage, Backups & Security
+
+- **100% Local Persistence (IndexedDB):** All projects, original PDFs, `.MD` files, and validation results are stored locally in your browser's IndexedDB (`papyr_research_db_v1`).
+- **Compressed Snapshots & Backups (`.papyr.json.gz`):** Under **Backup & Settings**, export Gzip-compressed multi-project archives or create instant local snapshots.
+- **Automatic Browser Language Detection:** The UI automatically starts in **Portuguese (`PT`)** when the browser locale is `pt-BR` or `pt-PT`, and defaults to **English (`EN`)** for all other locales (with an in-app `PT / EN` toggle).
+- **Security by Default:**
+  - All private API keys (`GEMINI_API_KEY`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`) are read strictly on the server via `.env` and never exposed to the browser.
+  - All `/api/*` endpoints enforce same-origin checks, custom headers, and ephemeral in-memory HMAC session tokens.
+  - Anti-SSRF protection on all outbound downloads and CSV formula-injection neutralization on exports.
+
+---
+
+## 6. Available Scripts
+
+| Command | Description |
+| :--- | :--- |
+| `npm run dev` | Starts the Express + Vite development server on port `15547` (or `PORT` from `.env`). |
+| `npm run build` | Builds the production frontend bundle into `dist/`. |
+| `npm start` | Starts the production server. |
+| `npm run lint` | Runs static TypeScript type checking (`tsc --noEmit`). |
+| `npm run test:pdf` | Runs the automated test suite for PDF → Markdown extraction, LaTeX normalization, link stripping, and Page-1 title identity guards. |
+
+---
+
+## 7. Versão em Português
+
+👉 **[Abrir documentação completa em Português (`README.pt-BR.md`)](./README.pt-BR.md)**
+
+<details>
+<summary>🇧🇷 Clique aqui para expandir o guia rápido em Português nesta página</summary>
+
+### O que é o Papyr
+
+**Papyr** é uma plataforma web local para condução de **Revisões Sistemáticas de Literatura (RSL)**, descoberta acadêmica multi-agregador, conversão estrutural de artigos **PDF para Markdown (`.MD`)**, auditoria de coerência científica por perguntas de pesquisa e síntese assistida por IA.
+
+### Instalação Rápida
+
+```bash
+git clone https://github.com/drayonrichard/Papyr.git
+cd Papyr
+npm install
+cp .env.example .env
+```
+
+Edite o arquivo `.env` definindo `GEMINI_API_KEY=sua_chave` (e opcionalmente `ACADEMIC_API_EMAIL`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `OPENALEX_API_KEY`) e inicie o servidor na porta **15547**:
+
+```bash
+npm run dev
+```
+
+Acesse: **[http://localhost:15547](http://localhost:15547)**
+
+### Fluxo de Uso em 4 Etapas
+
+1. **Configuração Inicial:** Verifique e libere a conexão com o Gemini IA (ou ative o *Modo Local 0 tokens*) e crie seu primeiro projeto escolhendo o modelo (*Pesquisa Livre* ou *Síntese Estruturada*). Você pode editar o nome, tema e objetivo do projeto a qualquer momento no botão **Editar** (ícone de lápis).
+2. **1. Descoberta & Importar:** Busque artigos nos agregadores acadêmicos, execute *snowballing* ou importe via Google Sheets público, CSV local ou PDFs em lote.
+3. **2. Baixar Artigos (OA + PDFs):** Baixe os PDFs Open Access automaticamente (gerando o `.MD` estrutural local sem gasto de tokens), envie PDFs manuais para artigos em *paywall* e visualize PDF e `.MD` lado a lado em **Ver PDF / .MD**.
+4. **3. Inspecionar, Validar & Pontuar:** Selecione as seções analisadas do artigo (extraídas automaticamente sob demanda), configure as perguntas de pesquisa e critérios de coerência, escolha o modelo Gemini e execute a validação.
+5. **4. Estúdio de Síntese & Exportação:** Com pelo menos 1 artigo baixado e validado, gere tabelas e quadros de síntese customizados (ou Tétrade de McLuhan) e exporte relatórios em Markdown (`.md`) e CSV filtrando entre **Apenas Validados** ou **Todos os Artigos**.
+
+</details>

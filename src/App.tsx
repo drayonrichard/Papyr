@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileSpreadsheet,
+  DownloadCloud,
   ListChecks,
   LayoutGrid,
   Table2,
@@ -11,255 +12,293 @@ import {
   Trash2,
   RefreshCw,
   Globe,
+  Sparkles,
+  FolderPlus,
+  FolderKanban,
+  HardDrive,
+  Lock,
+  Pencil,
 } from 'lucide-react';
 import type {
   AppSection,
   ArticleAnalysis,
   ArticleRecord,
   AugmentationRow,
+  BaseDocumentSpec,
   BatchConcurrency,
+  CoherenceCriterion,
+  CoherenceEvaluation,
+  CustomSynthesisView,
+  DiscoveredPaper,
   GeminiModelId,
-  ResearchWorkspaceState,
+  MarkdownSourceMode,
+  PdfExtractionDiagnostics,
+  ProjectDiscoverySession,
+  ProjectTemplateKind,
+  QuestionValidationAnswer,
+  RawArticleRecord,
+  ResearchProject,
+  ScoringWeights,
   TetradItem,
   TetradQuadrant,
   ValidationFieldKey,
   ValidationQuestion,
 } from './types';
-import { BASELINE_AUGMENTATION_TABLE, BASELINE_TETRAD } from './data/baseline';
 import {
+  computePaperScore,
   computeValidationSignature,
+  createDefaultCoherenceCriteria,
   createDefaultValidationQuestions,
+  DEFAULT_SCORING_WEIGHTS,
   DEFAULT_VALIDATION_FIELDS,
   getEffectiveQuestionFields,
-  LEGACY_PT_DEFAULT_Q1_TEXT,
-  LEGACY_PT_DEFAULT_Q2_TEXT,
 } from './data/validationDefaults';
+import {
+  createResearchProject,
+  deleteProjectById,
+  getRawArticle,
+  isStructuredTetradTemplate,
+  loadAllProjects,
+  makeRawArticleKey,
+  replaceAllProjectsFromRestore,
+  saveActiveProjectId,
+  saveProject,
+  saveRawArticle,
+  type FullBackupEnvelope,
+} from './utils/projectDb';
 import { useI18n } from './i18n/I18nContext';
 import {
   initLocalSession,
+  safeFetchBinary,
   safeFetchJson,
   SESSION_ACTIVE_EVENT,
   SESSION_EXPIRED_EVENT,
   type LocalProviderStatus,
 } from './utils/safeFetch';
 import { ImportView } from './components/ImportView';
-import { ArticlesView, type ArticlesSubTab } from './components/ArticlesView';
+import {
+  DownloadArticlesView,
+  isArticleDownloadedValid,
+} from './components/DownloadArticlesView';
+import { RawArticleViewerModal } from './components/RawArticleViewerModal';
+import type { ExtractedPdfUploadResult } from './components/BatchPdfImportPanel';
+import { ArticlesView } from './components/ArticlesView';
 import { ArticleDrawer } from './components/ArticleDrawer';
+import { SynthesisStudioView } from './components/SynthesisStudioView';
 import { TetradView } from './components/TetradView';
 import { AugmentationTableView } from './components/AugmentationTableView';
 import { ExportView } from './components/ExportView';
-
-const STORAGE_KEY = 'sinteze_sdlc_workspace_v1';
-
-function createInitialWorkspace(): ResearchWorkspaceState {
-  return {
-    sourceLabel: '',
-    selectedModel: 'gemini-4-hydrogen',
-    allowModelFallback: true,
-    batchConcurrency: 2,
-    articles: [],
-    tetrad: BASELINE_TETRAD.map((it) => ({ ...it, supportingArticleIds: [] })),
-    augmentationTable: BASELINE_AUGMENTATION_TABLE.map((r) => ({
-      ...r,
-      supportingArticleIds: [],
-    })),
-    validationQuestions: createDefaultValidationQuestions(),
-    validationDefaultFields: [...DEFAULT_VALIDATION_FIELDS],
-    validationAutoScrape: true,
-  };
-}
+import { BackupSettingsView } from './components/BackupSettingsView';
+import { FirstRunOnboardingView } from './components/FirstRunOnboardingView';
+import {
+  canonicalDoiKey,
+  canonicalTitleKey,
+  deduplicateArticleRecordsFirstOccurrence,
+} from './utils/paperDedup';
+import { normalizeKnownOaPdfHref } from './utils/oaUrlNormalizer';
+import { enrichCitationsOpenAlexBrowser } from './utils/browserAcademicFallback';
+import { base64ToBlob } from './utils/zipBuilder';
 
 function normalizeBatchConcurrency(raw?: unknown): BatchConcurrency {
   if (raw === 1 || raw === 2 || raw === 3) return raw;
   return 2;
 }
 
-function migrateSavedAugmentationTable(savedRows: AugmentationRow[]): AugmentationRow[] {
-  const baselineByCode = new Map(BASELINE_AUGMENTATION_TABLE.map((r) => [r.code, r]));
-  return savedRows.map((row) => {
-    const base = baselineByCode.get(row.code);
-    if (!base) return row;
-    const repairedOriginalChallenge = row.originalChallenge.includes('reliable, tractable, and modifiable')
-      ? base.originalChallenge
-      : row.originalChallenge;
-    const repairedProposedChallenge = row.proposedChallenge.includes('reliable, tractable, and modifiable')
-      ? base.originalChallenge
-      : row.proposedChallenge;
-    return {
-      ...row,
-      tetradSource: row.tetradSource || base.tetradSource,
-      originalChallenge: repairedOriginalChallenge,
-      proposedChallenge: repairedProposedChallenge,
-    };
-  });
+function normalizeTitleForMatch(title: string): string {
+  return canonicalTitleKey(title);
 }
 
-function restoreEnglishAnalysis(analysis?: ArticleAnalysis): ArticleAnalysis | undefined {
-  if (!analysis) return undefined;
-  if (!analysis.originalEnglish) {
-    if (!analysis.translationModelUsed) return analysis;
-    const { translationModelUsed: _removed, ...rest } = analysis;
-    return rest;
+function normalizeDoiForMatch(doi?: string): string {
+  return canonicalDoiKey(doi);
+}
+
+function formatArtId(n: number): string {
+  return `ART-${String(n).padStart(3, '0')}`;
+}
+
+function nextArticleNumber(articles: ArticleRecord[]): number {
+  let maxNum = 0;
+  for (const a of articles) {
+    const m = a.id.match(/(\d+)/);
+    if (m) {
+      const val = Number(m[1]);
+      if (Number.isFinite(val) && val > maxNum) maxNum = val;
+    }
   }
-  const orig = analysis.originalEnglish;
-  const { translationModelUsed: _removed, ...rest } = analysis;
+  return maxNum + 1;
+}
+
+function sanitizeLoadedProject(proj: ResearchProject): ResearchProject {
+  const weights = proj.scoringWeights || DEFAULT_SCORING_WEIGHTS;
+  const articles = (proj.articles || []).map((a) => {
+    const rawStatus = a.scrapeStatus as string;
+    const normalizedStatus: ArticleRecord['scrapeStatus'] =
+      rawStatus === 'downloading'
+        ? a.rawDownloaded
+          ? 'downloaded'
+          : 'pending'
+        : rawStatus === 'uploading_pdf'
+        ? a.rawDownloaded
+          ? 'downloaded'
+          : a.conclusionText
+          ? 'pending'
+          : 'paywall'
+        : rawStatus === 'scraping' || rawStatus === 'analyzing'
+        ? a.rawDownloaded
+          ? 'downloaded'
+          : 'pending'
+        : a.scrapeStatus;
+
+    const cleanArt: ArticleRecord = {
+      ...a,
+      scrapeStatus: normalizedStatus,
+      questionValidation:
+        a.questionValidation?.status === 'validating'
+          ? { ...a.questionValidation, status: 'idle' as const }
+          : a.questionValidation,
+    };
+
+    if (
+      !cleanArt.scoreBreakdown &&
+      (cleanArt.questionValidation?.status === 'completed' ||
+        typeof cleanArt.citationCount === 'number')
+    ) {
+      cleanArt.scoreBreakdown = computePaperScore(cleanArt, weights);
+    }
+    return cleanArt;
+  });
+
   return {
-    ...rest,
-    summary: orig.summary || analysis.summary,
-    keyPoints: orig.keyPoints?.length ? orig.keyPoints : analysis.keyPoints,
-    classification: orig.classification || analysis.classification,
-    tetradSignals: orig.tetradSignals?.length ? orig.tetradSignals : analysis.tetradSignals,
-    tableSignals: orig.tableSignals?.length ? orig.tableSignals : analysis.tableSignals,
-    coherenceWarning: orig.coherenceWarning,
-    originalEnglish: orig,
+    ...proj,
+    articles,
   };
 }
 
-function migrateDefaultValidationQuestions(questions: ValidationQuestion[]): ValidationQuestion[] {
-  const englishDefaults = createDefaultValidationQuestions();
-  const defById = new Map(englishDefaults.map((q) => [q.id, q]));
-  return questions.map((q) => {
-    if (q.id === 'q-default-1' && q.text.trim() === LEGACY_PT_DEFAULT_Q1_TEXT) {
-      const en = defById.get('q-default-1')!;
-      return { ...q, text: en.text, criteria: en.criteria };
-    }
-    if (q.id === 'q-default-2' && q.text.trim() === LEGACY_PT_DEFAULT_Q2_TEXT) {
-      const en = defById.get('q-default-2')!;
-      return { ...q, text: en.text, criteria: en.criteria };
-    }
-    return q;
-  });
-}
-
-function loadSavedWorkspace(): ResearchWorkspaceState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createInitialWorkspace();
-    const parsed = JSON.parse(raw) as Partial<ResearchWorkspaceState>;
-    const articles = Array.isArray(parsed.articles)
-      ? parsed.articles.map((a) => {
-          const restoredAnalysis = restoreEnglishAnalysis(a.analysis);
-          const rawStatus = a.scrapeStatus as string;
-          const normalizedStatus: ArticleRecord['scrapeStatus'] =
-            rawStatus === 'uploading_pdf'
-              ? a.conclusionText
-                ? 'pending'
-                : 'paywall'
-              : rawStatus === 'translating'
-              ? restoredAnalysis
-                ? 'completed'
-                : 'pending'
-              : rawStatus === 'scraping' || rawStatus === 'analyzing'
-              ? 'pending'
-              : a.scrapeStatus;
-          return {
-            ...a,
-            analysis: restoredAnalysis,
-            scrapeStatus: normalizedStatus,
-            questionValidation:
-              a.questionValidation?.status === 'validating'
-                ? { ...a.questionValidation, status: 'idle' as const }
-                : a.questionValidation,
-          };
-        })
-      : [];
-    const selectedModel: GeminiModelId =
-      parsed.selectedModel === 'gemini-3.1-flash-lite'
-        ? 'gemini-3.1-flash-lite'
-        : 'gemini-4-hydrogen';
-    return {
-      sourceLabel: typeof parsed.sourceLabel === 'string' ? parsed.sourceLabel : '',
-      spreadsheetId: parsed.spreadsheetId,
-      selectedSheet: parsed.selectedSheet,
-      selectedModel,
-      allowModelFallback: parsed.allowModelFallback !== false,
-      batchConcurrency: normalizeBatchConcurrency(parsed.batchConcurrency),
-      articles,
-      tetrad:
-        Array.isArray(parsed.tetrad) && parsed.tetrad.length > 0
-          ? parsed.tetrad
-          : createInitialWorkspace().tetrad,
-      augmentationTable:
-        Array.isArray(parsed.augmentationTable) && parsed.augmentationTable.length > 0
-          ? migrateSavedAugmentationTable(parsed.augmentationTable)
-          : createInitialWorkspace().augmentationTable,
-      lastSynthesizedAt: parsed.lastSynthesizedAt,
-      tetradChangeSummary: parsed.tetradChangeSummary,
-      tableChangeSummary: parsed.tableChangeSummary,
-      validationQuestions: Array.isArray(parsed.validationQuestions)
-        ? migrateDefaultValidationQuestions(parsed.validationQuestions)
-        : createDefaultValidationQuestions(),
-      validationDefaultFields: Array.isArray(parsed.validationDefaultFields)
-        ? parsed.validationDefaultFields
-        : [...DEFAULT_VALIDATION_FIELDS],
-      validationAutoScrape: parsed.validationAutoScrape !== false,
-    };
-  } catch {
-    return createInitialWorkspace();
-  }
-}
-
-const NAV_ITEMS: Array<{
+interface NavDef {
   id: AppSection;
   labelPt: string;
   labelEn: string;
   breadcrumbPt: string;
   breadcrumbEn: string;
   icon: React.ComponentType<{ className?: string }>;
-}> = [
+  structuredOnly?: boolean;
+}
+
+const ALL_NAV_ITEMS: NavDef[] = [
   {
     id: 'import',
-    labelPt: 'Importar Planilha',
-    labelEn: 'Import Sheet',
-    breadcrumbPt: 'Importar Planilha',
-    breadcrumbEn: 'Import Spreadsheet',
+    labelPt: '1. Descoberta & Importar',
+    labelEn: '1. Discovery & Import',
+    breadcrumbPt: '1. Descoberta & Importação',
+    breadcrumbEn: '1. Discovery & Import',
     icon: FileSpreadsheet,
   },
   {
+    id: 'download',
+    labelPt: '2. Baixar Artigos',
+    labelEn: '2. Download Articles',
+    breadcrumbPt: '2. Baixar Artigos (OA + PDFs)',
+    breadcrumbEn: '2. Download Articles (OA + PDFs)',
+    icon: DownloadCloud,
+  },
+  {
     id: 'articles',
-    labelPt: 'Artigos e Conclusões',
-    labelEn: 'Articles & Conclusions',
-    breadcrumbPt: 'Artigos e Conclusões',
-    breadcrumbEn: 'Articles & Conclusions',
+    labelPt: '3. Inspecionar & Validar',
+    labelEn: '3. Inspect & Validate',
+    breadcrumbPt: '3. Inspecionar, Validar & Pontuar',
+    breadcrumbEn: '3. Inspect, Validate & Score',
     icon: ListChecks,
   },
   {
+    id: 'synthesis',
+    labelPt: '4. Estúdio de Síntese',
+    labelEn: '4. Synthesis Studio',
+    breadcrumbPt: '4. Estúdio de Síntese & PDFs Base',
+    breadcrumbEn: '4. Synthesis Studio & Base PDFs',
+    icon: Sparkles,
+  },
+  {
     id: 'tetrad',
-    labelPt: 'Tétrade SDLC',
-    labelEn: 'SDLC Tetrad',
+    labelPt: 'Tétrade',
+    labelEn: 'Tetrad',
     breadcrumbPt: 'Tétrade de McLuhan',
     breadcrumbEn: "McLuhan's Tetrad",
     icon: LayoutGrid,
+    structuredOnly: true,
   },
   {
     id: 'table',
-    labelPt: 'Tabela A1–A10',
-    labelEn: 'Table A1–A10',
-    breadcrumbPt: 'Tabela de Aumento A1–A10',
-    breadcrumbEn: 'Augmentation Table A1–A10',
+    labelPt: 'Tabela Sintetizada',
+    labelEn: 'Synthesized Table',
+    breadcrumbPt: 'Tabela de Pontos Sintetizados',
+    breadcrumbEn: 'Synthesized Points Table',
     icon: Table2,
+    structuredOnly: true,
   },
   {
     id: 'export',
-    labelPt: 'Exportar',
-    labelEn: 'Export',
-    breadcrumbPt: 'Exportar CSV e Markdown',
-    breadcrumbEn: 'Export CSV & Markdown',
+    labelPt: 'Exportar Relatório',
+    labelEn: 'Export Report',
+    breadcrumbPt: 'Exportação de Relatórios & CSV',
+    breadcrumbEn: 'Reports & CSV Export',
     icon: Download,
+  },
+  {
+    id: 'backup',
+    labelPt: 'Backup & Configurações',
+    labelEn: 'Backup & Settings',
+    breadcrumbPt: 'Backup Local, Snapshots & Google Drive',
+    breadcrumbEn: 'Local Backup, Snapshots & Google Drive',
+    icon: HardDrive,
   },
 ];
 
+const EMPTY_PLACEHOLDER_PROJECT: ResearchProject = createResearchProject({
+  id: 'proj-loading',
+  name: 'Pesquisa Geral',
+  templateKind: 'general',
+});
+
 export default function App() {
   const { lang, setLang, pick } = useI18n();
-  const [workspace, setWorkspace] = useState<ResearchWorkspaceState>(() => loadSavedWorkspace());
-  const [activeSection, setActiveSection] = useState<AppSection>(() =>
-    loadSavedWorkspace().articles.length > 0 ? 'articles' : 'import'
-  );
-  const [articlesSubTab, setArticlesSubTab] = useState<ArticlesSubTab>('conclusions');
+
+  // Multi-project IndexedDB state
+  const [dbReady, setDbReady] = useState(false);
+  const [projects, setProjects] = useState<ResearchProject[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('');
+  const [activeSection, setActiveSection] = useState<AppSection>('import');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // Article inspection drawer
+  // Project management modals (Create, Edit, Delete)
+  const [newProjectModalOpen, setNewProjectModalOpen] = useState(false);
+  const [newProjName, setNewProjName] = useState('');
+  const [newProjTopic, setNewProjTopic] = useState('');
+  const [newProjObjective, setNewProjObjective] = useState('');
+  const [newProjTemplate, setNewProjTemplate] = useState<ProjectTemplateKind>('general');
+  const [editProjectModalOpen, setEditProjectModalOpen] = useState(false);
+  const [editProjName, setEditProjName] = useState('');
+  const [editProjTopic, setEditProjTopic] = useState('');
+  const [editProjObjective, setEditProjObjective] = useState('');
+  const [confirmDeleteProjectOpen, setConfirmDeleteProjectOpen] = useState(false);
+
+  // Article inspection drawer & Stage 2 raw article viewer modal
   const [selectedArticleId, setSelectedArticleId] = useState<string | null>(null);
+  const [rawViewerArticleId, setRawViewerArticleId] = useState<string | null>(null);
+
+  // Stage 2 pure raw download queue state (zero AI)
+  const [isRawBatchRunning, setIsRawBatchRunning] = useState(false);
+  const [rawBatchProgress, setRawBatchProgress] = useState<{
+    done: number;
+    total: number;
+    activeCount: number;
+    currentTitle: string;
+  }>({
+    done: 0,
+    total: 0,
+    activeCount: 0,
+    currentTitle: '',
+  });
+  const cancelRawBatchRef = useRef(false);
 
   // Batch queue & synthesis state
   const [isBatchRunning, setIsBatchRunning] = useState(false);
@@ -280,7 +319,7 @@ export default function App() {
   });
   const cancelBatchRef = useRef(false);
 
-  // Generic Question Validator batch state
+  // Unified Validator batch state
   const [isValidatingBatch, setIsValidatingBatch] = useState(false);
   const [validationProgress, setValidationProgress] = useState<{
     done: number;
@@ -299,6 +338,9 @@ export default function App() {
   });
   const cancelValidationBatchRef = useRef(false);
 
+  // Citation enrichment loading state
+  const [isEnrichingCitations, setIsEnrichingCitations] = useState(false);
+
   const workspaceSessionRef = useRef(0);
   const manualPdfQueueRef = useRef<
     Array<{ article: ArticleRecord; file: File; session: number; triggerValidator: boolean }>
@@ -312,65 +354,123 @@ export default function App() {
     queued: 0,
     downgradedToSingle: false,
   });
+
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [providerStatus, setProviderStatus] = useState<LocalProviderStatus | null>(null);
   const [localSessionActive, setLocalSessionActive] = useState(false);
   const [isRenewingSession, setIsRenewingSession] = useState(false);
 
-  const selectedModel: GeminiModelId = workspace.selectedModel || 'gemini-4-hydrogen';
-  const allowModelFallback: boolean = workspace.allowModelFallback !== false;
-  const batchConcurrency: BatchConcurrency = normalizeBatchConcurrency(workspace.batchConcurrency);
-  const validationQuestions: ValidationQuestion[] =
-    workspace.validationQuestions ?? createDefaultValidationQuestions();
-  const validationDefaultFields: ValidationFieldKey[] =
-    workspace.validationDefaultFields ?? DEFAULT_VALIDATION_FIELDS;
-  const validationAutoScrape: boolean = workspace.validationAutoScrape !== false;
+  // Hydrate projects from IndexedDB on initial mount
+  useEffect(() => {
+    let mounted = true;
+    void loadAllProjects()
+      .then(({ projects: loaded, activeProjectId: loadedActiveId }) => {
+        if (!mounted) return;
+        const cleanProjects = loaded.map(sanitizeLoadedProject);
+        setProjects(cleanProjects);
+        setActiveProjectId(loadedActiveId);
+        const active =
+          cleanProjects.find((p) => p.id === loadedActiveId) || cleanProjects[0];
+        if (active) {
+          const hasAnyDownloaded = active.articles.some((a) => isArticleDownloadedValid(a));
+          setActiveSection(
+            active.articles.length === 0
+              ? 'import'
+              : hasAnyDownloaded
+              ? 'articles'
+              : 'download'
+          );
+        }
+        setDbReady(true);
+      })
+      .catch((err) => {
+        console.error('Failed to load IndexedDB projects:', err);
+        if (mounted) setDbReady(true);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
+  const activeProject: ResearchProject = useMemo(() => {
+    return (
+      projects.find((p) => p.id === activeProjectId) ||
+      projects[0] ||
+      EMPTY_PLACEHOLDER_PROJECT
+    );
+  }, [projects, activeProjectId]);
+
+  // Debounced persist of activeProject to IndexedDB
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    if (!dbReady || !activeProject || activeProject.id === 'proj-loading') return;
+    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = setTimeout(() => {
+      void saveProject(activeProject).catch((err) =>
+        console.error('IndexedDB saveProject failed:', err)
+      );
+    }, 280);
+    return () => {
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    };
+  }, [activeProject, dbReady]);
+
+  const updateActiveProject = useCallback(
+    (updater: (prev: ResearchProject) => ResearchProject) => {
+      setProjects((prevList) =>
+        prevList.map((p) =>
+          p.id === activeProjectId
+            ? { ...updater(p), updatedAt: new Date().toISOString() }
+            : p
+        )
+      );
+    },
+    [activeProjectId]
+  );
+
+  // Derived active project settings & refs for async batch workers
+  const selectedModel: GeminiModelId = activeProject.selectedModel || 'gemini-4-hydrogen';
+  const allowModelFallback: boolean = activeProject.allowModelFallback !== false;
+  const batchConcurrency: BatchConcurrency = normalizeBatchConcurrency(
+    activeProject.batchConcurrency
+  );
+  const validationQuestions: ValidationQuestion[] =
+    activeProject.validationQuestions ?? createDefaultValidationQuestions();
+  const coherenceCriteria: CoherenceCriterion[] =
+    activeProject.coherenceCriteria ?? createDefaultCoherenceCriteria();
+  const scoringWeights: ScoringWeights =
+    activeProject.scoringWeights ?? DEFAULT_SCORING_WEIGHTS;
+  const validationDefaultFields: ValidationFieldKey[] =
+    activeProject.validationDefaultFields ?? DEFAULT_VALIDATION_FIELDS;
+  const validationAutoScrape: boolean = activeProject.validationAutoScrape !== false;
+
+  const activeProjectRef = useRef(activeProject);
   const selectedModelRef = useRef<GeminiModelId>(selectedModel);
   const allowFallbackRef = useRef<boolean>(allowModelFallback);
   const batchConcurrencyRef = useRef<BatchConcurrency>(batchConcurrency);
   const validationQuestionsRef = useRef<ValidationQuestion[]>(validationQuestions);
+  const coherenceCriteriaRef = useRef<CoherenceCriterion[]>(coherenceCriteria);
+  const scoringWeightsRef = useRef<ScoringWeights>(scoringWeights);
   const validationDefaultFieldsRef = useRef<ValidationFieldKey[]>(validationDefaultFields);
   const validationAutoScrapeRef = useRef<boolean>(validationAutoScrape);
-  const articlesSubTabRef = useRef<ArticlesSubTab>(articlesSubTab);
+
+  activeProjectRef.current = activeProject;
   selectedModelRef.current = selectedModel;
   allowFallbackRef.current = allowModelFallback;
   batchConcurrencyRef.current = batchConcurrency;
   validationQuestionsRef.current = validationQuestions;
+  coherenceCriteriaRef.current = coherenceCriteria;
+  scoringWeightsRef.current = scoringWeights;
   validationDefaultFieldsRef.current = validationDefaultFields;
   validationAutoScrapeRef.current = validationAutoScrape;
-  articlesSubTabRef.current = articlesSubTab;
 
-  const handleModelChange = (model: GeminiModelId) => {
-    setWorkspace((prev) => ({ ...prev, selectedModel: model }));
-  };
-
-  const handleAllowFallbackChange = (allow: boolean) => {
-    setWorkspace((prev) => ({ ...prev, allowModelFallback: allow }));
-  };
-
-  const handleBatchConcurrencyChange = (concurrency: BatchConcurrency) => {
-    setWorkspace((prev) => ({ ...prev, batchConcurrency: concurrency }));
-  };
-
-  const handleValidationQuestionsChange = (next: ValidationQuestion[]) => {
-    setWorkspace((prev) => ({ ...prev, validationQuestions: next }));
-  };
-
-  const handleValidationDefaultFieldsChange = (next: ValidationFieldKey[]) => {
-    setWorkspace((prev) => ({ ...prev, validationDefaultFields: next }));
-  };
-
-  const handleValidationAutoScrapeChange = (next: boolean) => {
-    setWorkspace((prev) => ({ ...prev, validationAutoScrape: next }));
-  };
-
+  // Session lifecycle listeners
   useEffect(() => {
     const onExpired = () => {
       setSessionExpired(true);
+      cancelRawBatchRef.current = true;
       cancelBatchRef.current = true;
       cancelValidationBatchRef.current = true;
     };
@@ -390,66 +490,1441 @@ export default function App() {
     void initLocalSession(false).then((res) => {
       if (!active) return;
       setLocalSessionActive(res.sessionActive);
-      if (res.provider) {
-        setProviderStatus(res.provider);
-      }
+      if (res.provider) setProviderStatus(res.provider);
     });
     return () => {
       active = false;
     };
   }, []);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(workspace));
-    } catch {
-      // Ignore quota errors on very large sessions
-    }
-  }, [workspace]);
-
-  const selectedArticle = useMemo(
-    () => workspace.articles.find((a) => a.id === selectedArticleId) || null,
-    [workspace.articles, selectedArticleId]
-  );
-
-  const analyzedCount = useMemo(
-    () => workspace.articles.filter((a) => Boolean(a.analysis)).length,
-    [workspace.articles]
-  );
-
-  const updateArticle = (id: string, patch: Partial<ArticleRecord>) => {
-    setWorkspace((prev) => ({
-      ...prev,
-      articles: prev.articles.map((a) => (a.id === id ? { ...a, ...patch } : a)),
-    }));
-  };
-
-  const handleImportArticles = (
-    articles: ArticleRecord[],
-    sourceLabel: string,
-    meta?: { spreadsheetId?: string; selectedSheet?: string }
-  ) => {
+  const resetRunningQueues = () => {
+    cancelRawBatchRef.current = true;
     cancelBatchRef.current = true;
+    cancelValidationBatchRef.current = true;
     workspaceSessionRef.current += 1;
     manualPdfQueueRef.current = [];
     manualPdfActiveIdsRef.current.clear();
     manualPdfDowngradedRef.current = false;
     setManualPdfStatus({ active: 0, queued: 0, downgradedToSingle: false });
-    setWorkspace((prev) => ({
-      ...createInitialWorkspace(),
-      selectedModel: prev.selectedModel || 'gemini-4-hydrogen',
-      allowModelFallback: prev.allowModelFallback !== false,
-      batchConcurrency: normalizeBatchConcurrency(prev.batchConcurrency),
+    setIsRawBatchRunning(false);
+    setIsBatchRunning(false);
+    setIsValidatingBatch(false);
+    setSelectedArticleId(null);
+    setRawViewerArticleId(null);
+  };
+
+  // Switch active project
+  const handleSelectProject = (projectId: string) => {
+    if (projectId === activeProjectId) return;
+    resetRunningQueues();
+    setGlobalError(null);
+    setActiveProjectId(projectId);
+    void saveActiveProjectId(projectId);
+    const target = projects.find((p) => p.id === projectId);
+    if (target) {
+      if (
+        !isStructuredTetradTemplate(target.templateKind) &&
+        (activeSection === 'tetrad' || activeSection === 'table')
+      ) {
+        setActiveSection('synthesis');
+      }
+    }
+  };
+
+  const handleCreateProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newProjName.trim();
+    if (!name) return;
+
+    const created = createResearchProject({
+      name,
+      researchTopic: newProjTopic.trim(),
+      researchObjective: newProjObjective.trim(),
+      templateKind: newProjTemplate,
+    });
+
+    resetRunningQueues();
+    setProjects((prev) => [created, ...prev]);
+    setActiveProjectId(created.id);
+    await saveProject(created);
+    await saveActiveProjectId(created.id);
+
+    setNewProjName('');
+    setNewProjTopic('');
+    setNewProjObjective('');
+    setNewProjTemplate('general');
+    setNewProjectModalOpen(false);
+    setActiveSection('import');
+  };
+
+  const handleCreateFirstProjectFromOnboarding = async (input: {
+    name: string;
+    researchTopic: string;
+    researchObjective: string;
+    templateKind: ProjectTemplateKind;
+  }) => {
+    const created = createResearchProject({
+      name: input.name,
+      researchTopic: input.researchTopic,
+      researchObjective: input.researchObjective,
+      templateKind: input.templateKind,
+    });
+    resetRunningQueues();
+    setProjects([created]);
+    setActiveProjectId(created.id);
+    await saveProject(created);
+    await saveActiveProjectId(created.id);
+    setActiveSection('import');
+  };
+
+  const openEditProjectModal = () => {
+    if (!activeProject || activeProject.id === 'proj-loading') return;
+    setEditProjName(activeProject.name);
+    setEditProjTopic(activeProject.researchTopic || '');
+    setEditProjObjective(activeProject.researchObjective || '');
+    setEditProjectModalOpen(true);
+  };
+
+  const handleSaveEditedProject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = editProjName.trim();
+    if (!cleanName || !activeProject || activeProject.id === 'proj-loading') return;
+    const updated: ResearchProject = {
+      ...activeProject,
+      name: cleanName,
+      researchTopic: editProjTopic.trim(),
+      researchObjective: editProjObjective.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+    setEditProjectModalOpen(false);
+    await saveProject(updated);
+  };
+
+  const handleDeleteActiveProject = async () => {
+    if (projects.length === 0) return;
+    const toDeleteId = activeProject.id;
+    const remaining = projects.filter((p) => p.id !== toDeleteId);
+    resetRunningQueues();
+    setConfirmDeleteProjectOpen(false);
+    await deleteProjectById(toDeleteId);
+
+    if (remaining.length === 0) {
+      setProjects([]);
+      setActiveProjectId('');
+      await saveActiveProjectId('');
+      return;
+    }
+
+    const nextActive = remaining[0];
+    setProjects(remaining);
+    setActiveProjectId(nextActive.id);
+    await saveActiveProjectId(nextActive.id);
+    if (
+      !isStructuredTetradTemplate(nextActive.templateKind) &&
+      (activeSection === 'tetrad' || activeSection === 'table')
+    ) {
+      setActiveSection('synthesis');
+    }
+  };
+
+  const handleRestoreAllProjects = async (
+    envelope: FullBackupEnvelope,
+    _sourceLabel: string
+  ) => {
+    resetRunningQueues();
+    const restored = await replaceAllProjectsFromRestore(
+      envelope.projects,
+      envelope.activeProjectId
+    );
+    const clean = restored.projects.map(sanitizeLoadedProject);
+    setProjects(clean);
+    setActiveProjectId(restored.activeProjectId);
+    const nextActive =
+      clean.find((p) => p.id === restored.activeProjectId) || clean[0];
+    if (
+      nextActive &&
+      !isStructuredTetradTemplate(nextActive.templateKind) &&
+      (activeSection === 'tetrad' || activeSection === 'table')
+    ) {
+      setActiveSection('synthesis');
+    }
+  };
+
+  const selectedArticle = useMemo(
+    () => activeProject.articles.find((a) => a.id === selectedArticleId) || null,
+    [activeProject.articles, selectedArticleId]
+  );
+
+  const rawViewerArticle = useMemo(
+    () => activeProject.articles.find((a) => a.id === rawViewerArticleId) || null,
+    [activeProject.articles, rawViewerArticleId]
+  );
+
+  const downloadedValidCount = useMemo(
+    () => activeProject.articles.filter((a) => isArticleDownloadedValid(a)).length,
+    [activeProject.articles]
+  );
+
+  const downloadedAndValidatedCount = useMemo(
+    () =>
+      activeProject.articles.filter(
+        (a) =>
+          isArticleDownloadedValid(a) &&
+          (a.questionValidation?.status === 'completed' || Boolean(a.analysis))
+      ).length,
+    [activeProject.articles]
+  );
+
+  const hasArticles = activeProject.articles.length > 0;
+  const stage3Unlocked = downloadedValidCount >= 1;
+  const stage4AndExportUnlocked = downloadedAndValidatedCount >= 1;
+
+  const getSectionLockInfo = useCallback(
+    (
+      sectionId: AppSection
+    ): { locked: boolean; shortHintPt: string; shortHintEn: string; reasonPt: string; reasonEn: string } => {
+      if (sectionId === 'import' || sectionId === 'backup') {
+        return { locked: false, shortHintPt: '', shortHintEn: '', reasonPt: '', reasonEn: '' };
+      }
+      if (sectionId === 'download') {
+        if (!hasArticles) {
+          return {
+            locked: true,
+            shortHintPt: 'Adicione artigos na Etapa 1',
+            shortHintEn: 'Add papers in Stage 1',
+            reasonPt:
+              'Adicione pelo menos 1 artigo em 1. Descoberta & Importar para liberar o download.',
+            reasonEn:
+              'Add at least 1 paper in 1. Discovery & Import to unlock downloading.',
+          };
+        }
+        return { locked: false, shortHintPt: '', shortHintEn: '', reasonPt: '', reasonEn: '' };
+      }
+      if (sectionId === 'articles') {
+        if (!hasArticles) {
+          return {
+            locked: true,
+            shortHintPt: 'Adicione e baixe artigos',
+            shortHintEn: 'Add & download papers',
+            reasonPt:
+              'Adicione artigos na Etapa 1 e baixe pelo menos 1 arquivo válido na Etapa 2 para liberar.',
+            reasonEn:
+              'Add papers in Stage 1 and download at least 1 valid file in Stage 2 to unlock.',
+          };
+        }
+        if (!stage3Unlocked) {
+          return {
+            locked: true,
+            shortHintPt: 'Baixe ≥ 1 artigo na Etapa 2',
+            shortHintEn: 'Download ≥ 1 paper in Stage 2',
+            reasonPt:
+              'Baixe ou envie pelo menos 1 arquivo de artigo válido em 2. Baixar Artigos para liberar a inspeção e validação.',
+            reasonEn:
+              'Download or upload at least 1 valid article file in 2. Download Articles to unlock inspection and validation.',
+          };
+        }
+        return { locked: false, shortHintPt: '', shortHintEn: '', reasonPt: '', reasonEn: '' };
+      }
+      // Stage 4: Synthesis Studio, Tetrad, Synthesized Table, Export Report require >= 1 downloaded & validated
+      if (!hasArticles) {
+        return {
+          locked: true,
+          shortHintPt: '0/1 baixado e validado',
+          shortHintEn: '0/1 downloaded & validated',
+          reasonPt:
+            'Adicione artigos na Etapa 1, baixe na Etapa 2 e valide pelo menos 1 artigo na Etapa 3 para liberar.',
+          reasonEn:
+            'Add papers in Stage 1, download in Stage 2, and validate at least 1 paper in Stage 3 to unlock.',
+        };
+      }
+      if (!stage4AndExportUnlocked) {
+        return {
+          locked: true,
+          shortHintPt: `${downloadedAndValidatedCount}/1 baixado e validado`,
+          shortHintEn: `${downloadedAndValidatedCount}/1 downloaded & validated`,
+          reasonPt: `Necessário ter pelo menos 1 artigo baixado e validado (${downloadedAndValidatedCount}/1 pronto) para liberar Síntese e Exportação.`,
+          reasonEn: `Requires at least 1 downloaded and validated article (${downloadedAndValidatedCount}/1 ready) to unlock Synthesis and Export.`,
+        };
+      }
+      return { locked: false, shortHintPt: '', shortHintEn: '', reasonPt: '', reasonEn: '' };
+    },
+    [hasArticles, stage3Unlocked, stage4AndExportUnlocked, downloadedAndValidatedCount]
+  );
+
+  // Guard: if the active project no longer satisfies the prerequisite for the current section, redirect cleanly
+  useEffect(() => {
+    if (!dbReady) return;
+    const lock = getSectionLockInfo(activeSection);
+    if (!lock.locked) return;
+    if (!hasArticles) {
+      setActiveSection('import');
+    } else if (!stage3Unlocked) {
+      setActiveSection('download');
+    } else {
+      setActiveSection('articles');
+    }
+  }, [dbReady, activeProject.id, activeSection, hasArticles, stage3Unlocked, getSectionLockInfo]);
+
+  const handlePersistDiscoverySession = useCallback(
+    (session: ProjectDiscoverySession) => {
+      updateActiveProject((prev) => ({
+        ...prev,
+        lastDiscoverySession: session,
+      }));
+    },
+    [updateActiveProject]
+  );
+
+  const updateArticle = useCallback(
+    (id: string, patch: Partial<ArticleRecord>) => {
+      updateActiveProject((prev) => ({
+        ...prev,
+        articles: prev.articles.map((a) => (a.id === id ? { ...a, ...patch } : a)),
+      }));
+    },
+    [updateActiveProject]
+  );
+
+  // Settings handlers
+  const handleModelChange = (model: GeminiModelId) =>
+    updateActiveProject((prev) => ({ ...prev, selectedModel: model }));
+  const handleAllowFallbackChange = (allow: boolean) =>
+    updateActiveProject((prev) => ({ ...prev, allowModelFallback: allow }));
+  const handleBatchConcurrencyChange = (concurrency: BatchConcurrency) =>
+    updateActiveProject((prev) => ({ ...prev, batchConcurrency: concurrency }));
+  const handleValidationQuestionsChange = (next: ValidationQuestion[]) =>
+    updateActiveProject((prev) => ({ ...prev, validationQuestions: next }));
+  const handleCoherenceCriteriaChange = (next: CoherenceCriterion[]) =>
+    updateActiveProject((prev) => ({ ...prev, coherenceCriteria: next }));
+  const handleValidationDefaultFieldsChange = (next: ValidationFieldKey[]) =>
+    updateActiveProject((prev) => ({ ...prev, validationDefaultFields: next }));
+  const handleValidationAutoScrapeChange = (next: boolean) =>
+    updateActiveProject((prev) => ({ ...prev, validationAutoScrape: next }));
+  const handleChangeResearchContext = (patch: {
+    researchTopic?: string;
+    researchObjective?: string;
+  }) => updateActiveProject((prev) => ({ ...prev, ...patch }));
+
+  const handleChangeScoringWeights = (nextWeights: ScoringWeights) => {
+    updateActiveProject((prev) => ({
+      ...prev,
+      scoringWeights: nextWeights,
+      articles: prev.articles.map((a) =>
+        a.questionValidation?.status === 'completed' ||
+        typeof a.citationCount === 'number'
+          ? { ...a, scoreBreakdown: computePaperScore(a, nextWeights) }
+          : a
+      ),
+    }));
+  };
+
+  // Spreadsheet / CSV import (strict first-occurrence Set dedup before any scraping/PDF download)
+  const handleImportArticles = (
+    articles: ArticleRecord[],
+    sourceLabel: string,
+    meta?: { spreadsheetId?: string; selectedSheet?: string }
+  ) => {
+    resetRunningQueues();
+    const weights = scoringWeightsRef.current;
+    const { unique: uniqueIncoming } = deduplicateArticleRecordsFirstOccurrence(articles);
+    const scored = uniqueIncoming.map((a) => {
+      const normalizedFromResolved = a.resolvedUrl ? normalizeKnownOaPdfHref(a.resolvedUrl) : '';
+      const normalizedFromUrl = a.url ? normalizeKnownOaPdfHref(a.url) : '';
+      const resolvedUrl =
+        normalizedFromResolved ||
+        (normalizedFromUrl && normalizedFromUrl !== a.url ? normalizedFromUrl : undefined);
+      const base = { ...a, resolvedUrl, sourceDatabase: 'sheet' as const };
+      return typeof a.citationCount === 'number'
+        ? { ...base, scoreBreakdown: computePaperScore(base, weights) }
+        : base;
+    });
+    updateActiveProject((prev) => ({
+      ...prev,
       sourceLabel,
       spreadsheetId: meta?.spreadsheetId,
       selectedSheet: meta?.selectedSheet,
-      articles,
+      articles: scored,
     }));
-    setSelectedArticleId(null);
     setGlobalError(null);
-    setActiveSection('articles');
+    setActiveSection('download');
   };
 
+  // Multi-aggregator Discovery import (strict first-occurrence Set dedup against project + incoming)
+  const handleAddDiscoveredPapers = (
+    papers: DiscoveredPaper[],
+    mode: 'append' | 'replace',
+    label: string
+  ) => {
+    if (papers.length === 0) return;
+    const weights = scoringWeightsRef.current;
+
+    updateActiveProject((prev) => {
+      const baseList = mode === 'replace' ? [] : [...prev.articles];
+      const { unique: uniquePapers } = deduplicateArticleRecordsFirstOccurrence(papers, baseList);
+
+      let nextNum = nextArticleNumber(baseList);
+      let nextRow =
+        baseList.length > 0 ? Math.max(...baseList.map((a) => a.rowIndex)) + 1 : 2;
+
+      const added: ArticleRecord[] = uniquePapers.map((p) => {
+        const normalizedOa = p.oaPdfUrl ? normalizeKnownOaPdfHref(p.oaPdfUrl) : '';
+        const normalizedFromUrl = p.url ? normalizeKnownOaPdfHref(p.url) : '';
+        const resolvedUrl =
+          normalizedOa ||
+          (normalizedFromUrl && normalizedFromUrl !== p.url ? normalizedFromUrl : undefined);
+        const rec: ArticleRecord = {
+          id: formatArtId(nextNum++),
+          rowIndex: nextRow++,
+          title: p.title,
+          authors: p.authors,
+          year: p.year,
+          venue: p.venue,
+          abstract: p.abstract,
+          keywords: p.keywords || '',
+          doi: p.doi,
+          url: p.url,
+          resolvedUrl,
+          citationCount: p.citationCount,
+          referenceCount: p.referenceCount,
+          citationUpdatedAt:
+            typeof p.citationCount === 'number' ? new Date().toISOString() : undefined,
+          sourceDatabase: p.sourceDatabase,
+          scrapeStatus: 'pending',
+          contentSource: 'none',
+          conclusionText: '',
+          inSample: false,
+          manuallyVerified: false,
+          reviewerNote: '',
+        };
+        if (typeof rec.citationCount === 'number') {
+          rec.scoreBreakdown = computePaperScore(rec, weights);
+        }
+        return rec;
+      });
+
+      return {
+        ...prev,
+        sourceLabel:
+          mode === 'replace'
+            ? label
+            : prev.articles.length > 0
+            ? `${prev.sourceLabel} + ${label}`
+            : label,
+        articles: [...baseList, ...added],
+      };
+    });
+
+    setGlobalError(null);
+  };
+
+  // Batch local PDF upload matcher/creator (persists original PDF binary + raw full text to IndexedDB with 0 AI)
+  const handleApplyBatchPdfResults = async (
+    items: ExtractedPdfUploadResult[]
+  ): Promise<{ matchedCount: number; createdCount: number }> => {
+    let matchedCount = 0;
+    let createdCount = 0;
+    const projId = activeProjectRef.current.id;
+    const now = new Date().toISOString();
+
+    const updatedList = [...activeProjectRef.current.articles];
+    let nextNum = nextArticleNumber(updatedList);
+    let nextRow =
+      updatedList.length > 0 ? Math.max(...updatedList.map((a) => a.rowIndex)) + 1 : 2;
+
+    const rawRecordsToPersist: Array<Parameters<typeof saveRawArticle>[0]> = [];
+
+    for (const item of items) {
+      const pdfDoi = normalizeDoiForMatch(item.inferredDoi);
+      const pdfTitle = normalizeTitleForMatch(
+        item.inferredTitle || item.filename.replace(/\.pdf$/i, '')
+      );
+
+      const matchIdx = updatedList.findIndex((art) => {
+        const artDoi = normalizeDoiForMatch(art.doi);
+        if (pdfDoi && artDoi && pdfDoi === artDoi) return true;
+        const artTitle = normalizeTitleForMatch(art.title);
+        if (pdfTitle.length >= 16 && artTitle.length >= 16) {
+          return (
+            artTitle === pdfTitle ||
+            artTitle.includes(pdfTitle.slice(0, 36)) ||
+            pdfTitle.includes(artTitle.slice(0, 36))
+          );
+        }
+        return false;
+      });
+
+      const hasRawPayload =
+        Boolean(item.pdfFile) ||
+        typeof item.rawMarkdown === 'string' ||
+        typeof item.rawText === 'string';
+      const rawMarkdown = item.rawMarkdown || item.rawText || '';
+      const rawMarkdownLength = item.rawMarkdownLength ?? item.rawTextLength ?? rawMarkdown.length;
+      const mdSource: MarkdownSourceMode =
+        item.markdownSource || (rawMarkdown ? 'local_library' : 'legacy_text');
+
+      if (matchIdx >= 0) {
+        const existing = updatedList[matchIdx];
+        updatedList[matchIdx] = {
+          ...existing,
+          abstract: existing.abstract || item.inferredAbstract || '',
+          doi: existing.doi || item.inferredDoi || '',
+          introductionText: item.introductionText || existing.introductionText,
+          methodologyText: item.methodologyText || existing.methodologyText,
+          resultsText: item.resultsText || existing.resultsText,
+          resumeText: item.resumeText || existing.resumeText,
+          conclusionText: item.conclusionText || existing.conclusionText,
+          contentSource: 'manual_pdf',
+          scrapeStatus: existing.analysis
+            ? 'completed'
+            : hasRawPayload
+            ? 'downloaded'
+            : 'pending',
+          scrapeNote:
+            item.note || `PDF "${item.filename}" + Markdown (.md) salvos localmente (pronto para Etapa 3).`,
+          rawDownloaded: hasRawPayload ? true : existing.rawDownloaded,
+          rawHasPdf: item.pdfFile ? true : existing.rawHasPdf,
+          rawPdfFilename: item.pdfFile ? item.filename : existing.rawPdfFilename,
+          rawPdfBytes: item.pdfFile ? item.pdfFile.size : existing.rawPdfBytes,
+          rawTextLength: hasRawPayload ? rawMarkdownLength : existing.rawTextLength,
+          rawMarkdownLength: hasRawPayload ? rawMarkdownLength : existing.rawMarkdownLength,
+          markdownSource: hasRawPayload ? mdSource : existing.markdownSource,
+          rawDownloadedAt: hasRawPayload ? now : existing.rawDownloadedAt,
+          rawSource: hasRawPayload ? 'manual_pdf' : existing.rawSource,
+          rawDiagnostics: item.diagnostics || existing.rawDiagnostics,
+        };
+        if (hasRawPayload) {
+          rawRecordsToPersist.push({
+            key: makeRawArticleKey(projId, existing.id),
+            projectId: projId,
+            articleId: existing.id,
+            source: 'manual_pdf',
+            hasPdf: Boolean(item.pdfFile),
+            pdfFilename: item.filename,
+            pdfSizeBytes: item.pdfFile?.size || 0,
+            pdfBlob: item.pdfFile,
+            rawText: rawMarkdown,
+            rawTextLength: rawMarkdownLength,
+            rawMarkdown,
+            rawMarkdownLength,
+            pageMarkdowns: item.pageMarkdowns,
+            markdownSource: mdSource,
+            diagnostics: item.diagnostics,
+            downloadedAt: now,
+          });
+        }
+        matchedCount += 1;
+      } else {
+        const newId = formatArtId(nextNum++);
+        updatedList.push({
+          id: newId,
+          rowIndex: nextRow++,
+          title: item.inferredTitle || item.filename.replace(/\.pdf$/i, ''),
+          authors: '',
+          year: '',
+          venue: '',
+          abstract: item.inferredAbstract || '',
+          keywords: '',
+          doi: item.inferredDoi || '',
+          url: '',
+          sourceDatabase: 'pdf_upload',
+          scrapeStatus: hasRawPayload ? 'downloaded' : 'pending',
+          contentSource: 'manual_pdf',
+          introductionText: item.introductionText,
+          methodologyText: item.methodologyText,
+          resultsText: item.resultsText,
+          resumeText: item.resumeText,
+          conclusionText: item.conclusionText || '',
+          scrapeNote:
+            item.note || `PDF "${item.filename}" + Markdown (.md) salvos localmente (pronto para Etapa 3).`,
+          rawDownloaded: hasRawPayload,
+          rawHasPdf: Boolean(item.pdfFile),
+          rawPdfFilename: item.pdfFile ? item.filename : undefined,
+          rawPdfBytes: item.pdfFile ? item.pdfFile.size : undefined,
+          rawTextLength: hasRawPayload ? rawMarkdownLength : undefined,
+          rawMarkdownLength: hasRawPayload ? rawMarkdownLength : undefined,
+          markdownSource: hasRawPayload ? mdSource : undefined,
+          rawDownloadedAt: hasRawPayload ? now : undefined,
+          rawSource: hasRawPayload ? 'manual_pdf' : undefined,
+          rawDiagnostics: item.diagnostics,
+          inSample: false,
+          manuallyVerified: false,
+          reviewerNote: '',
+        });
+        if (hasRawPayload) {
+          rawRecordsToPersist.push({
+            key: makeRawArticleKey(projId, newId),
+            projectId: projId,
+            articleId: newId,
+            source: 'manual_pdf',
+            hasPdf: Boolean(item.pdfFile),
+            pdfFilename: item.filename,
+            pdfSizeBytes: item.pdfFile?.size || 0,
+            pdfBlob: item.pdfFile,
+            rawText: rawMarkdown,
+            rawTextLength: rawMarkdownLength,
+            rawMarkdown,
+            rawMarkdownLength,
+            pageMarkdowns: item.pageMarkdowns,
+            markdownSource: mdSource,
+            diagnostics: item.diagnostics,
+            downloadedAt: now,
+          });
+        }
+        createdCount += 1;
+      }
+    }
+
+    await Promise.all(rawRecordsToPersist.map((rec) => saveRawArticle(rec)));
+
+    updateActiveProject((prev) => ({
+      ...prev,
+      sourceLabel:
+        prev.articles.length === 0
+          ? `Batch PDF (${items.length} arquivos)`
+          : prev.sourceLabel,
+      articles: updatedList,
+    }));
+
+    // Automatic hybrid selective-page AI refinement for batch PDFs with figures/tables/formulas/corrupted pages
+    const articlesById = new Map(updatedList.map((a) => [a.id, a]));
+    for (const rec of rawRecordsToPersist) {
+      if (rec.hasPdf && rec.pdfBlob && (rec.diagnostics?.visualPagesDetected?.length ?? 0) > 0) {
+        const targetArt = articlesById.get(rec.articleId);
+        if (targetArt) {
+          try {
+            await handleRefineArticleVisualPagesWithAi(targetArt, rec);
+          } catch {
+            // Non-destructive: clean local Markdown remains preserved in IndexedDB
+          }
+        }
+      }
+    }
+
+    return { matchedCount, createdCount };
+  };
+
+  // Stage 2: Pure Raw Article Download (ZERO AI, ZERO section slicing)
+  const downloadRawSingle = async (
+    article: ArticleRecord
+  ): Promise<'downloaded' | 'paywall' | 'error'> => {
+    setGlobalError(null);
+    const projId = activeProjectRef.current.id;
+    updateArticle(article.id, {
+      scrapeStatus: 'downloading',
+      scrapeNote: pick('Baixando artigo bruto completo...', 'Downloading raw full article...'),
+    });
+
+    try {
+      const res = await safeFetchJson<{
+        status?: 'downloaded' | 'paywall' | 'error';
+        contentSource?: ArticleRecord['contentSource'];
+        resolvedUrl?: string;
+        rejectedMismatch?: boolean;
+        hasPdf?: boolean;
+        pdfBase64?: string;
+        pdfToken?: string;
+        pdfFilename?: string;
+        pdfSizeBytes?: number;
+        pdfBytes?: number;
+        rawText?: string;
+        rawTextLength?: number;
+        rawMarkdown?: string;
+        rawMarkdownLength?: number;
+        pageMarkdowns?: string[];
+        markdownSource?: MarkdownSourceMode;
+        diagnostics?: PdfExtractionDiagnostics;
+        note?: string;
+        error?: string;
+      }>('/api/articles/download-raw', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: article.title,
+          doi: article.doi,
+          url: article.url,
+          resolvedUrl: article.resolvedUrl,
+        }),
+      });
+
+      const data = res.data;
+      if (!res.ok || !data || data.status === 'error') {
+        updateArticle(article.id, {
+          scrapeStatus: 'error',
+          scrapeNote: data?.note || res.error || 'Erro ao baixar arquivo bruto.',
+        });
+        return 'error';
+      }
+
+      if (data.status === 'paywall') {
+        updateArticle(article.id, {
+          scrapeStatus: 'paywall',
+          // Only clear a stored resolvedUrl when the Identity Guard confirmed a title/DOI mismatch;
+          // preserve valid Discovery OA PDF links (e.g. HAL /document) across transient paywall/network misses.
+          resolvedUrl: data.rejectedMismatch
+            ? undefined
+            : data.resolvedUrl || article.resolvedUrl,
+          scrapeNote:
+            data.note ||
+            pick(
+              'Artigo protegido por paywall. Envie o PDF local nesta etapa.',
+              'Article behind paywall. Upload the local PDF in this stage.'
+            ),
+        });
+        return 'paywall';
+      }
+
+      const now = new Date().toISOString();
+      const source = data.contentSource || 'direct_pdf';
+      let pdfBlob: Blob | undefined;
+      if (data.hasPdf && data.pdfBase64) {
+        pdfBlob = base64ToBlob(data.pdfBase64, 'application/pdf');
+      } else if (data.hasPdf && data.pdfToken && (data.pdfSizeBytes || 0) > 0) {
+        // Download large PDF (> 18 MB) in safe 12 MB binary chunks to stay well below proxy limits
+        const totalSize = data.pdfSizeBytes!;
+        const chunkSize = 12 * 1024 * 1024;
+        const parts: ArrayBuffer[] = [];
+        for (let offset = 0; offset < totalSize; offset += chunkSize) {
+          const length = Math.min(chunkSize, totalSize - offset);
+          const chunkRes = await safeFetchBinary(
+            `/api/articles/pdf-chunk/${encodeURIComponent(data.pdfToken)}?offset=${offset}&length=${length}`
+          );
+          if (!chunkRes.ok || !chunkRes.buffer) {
+            throw new Error(chunkRes.error || 'Falha ao transferir bloco do PDF grande.');
+          }
+          parts.push(chunkRes.buffer);
+        }
+        pdfBlob = new Blob(parts, { type: 'application/pdf' });
+      }
+      const rawMarkdown = data.rawMarkdown || data.rawText || '';
+      const rawMarkdownLength =
+        data.rawMarkdownLength ?? data.rawTextLength ?? rawMarkdown.length;
+      const mdSource: MarkdownSourceMode = data.markdownSource || 'local_library';
+
+      const savedRawRecord: RawArticleRecord = {
+        key: makeRawArticleKey(projId, article.id),
+        projectId: projId,
+        articleId: article.id,
+        source,
+        resolvedUrl: data.resolvedUrl || article.resolvedUrl,
+        hasPdf: Boolean(pdfBlob),
+        pdfFilename: data.pdfFilename,
+        pdfSizeBytes: pdfBlob ? pdfBlob.size : 0,
+        pdfBlob,
+        rawText: rawMarkdown,
+        rawTextLength: rawMarkdownLength,
+        rawMarkdown,
+        rawMarkdownLength,
+        pageMarkdowns: data.pageMarkdowns,
+        markdownSource: mdSource,
+        diagnostics: data.diagnostics,
+        downloadedAt: now,
+      };
+
+      await saveRawArticle(savedRawRecord);
+
+      updateArticle(article.id, {
+        contentSource: source,
+        resolvedUrl: data.resolvedUrl || article.resolvedUrl,
+        scrapeStatus: article.analysis ? 'completed' : 'downloaded',
+        scrapeNote: data.note,
+        rawDownloaded: true,
+        rawHasPdf: Boolean(pdfBlob),
+        rawPdfFilename: data.pdfFilename,
+        rawPdfBytes: pdfBlob ? pdfBlob.size : 0,
+        rawTextLength: rawMarkdownLength,
+        rawMarkdownLength,
+        markdownSource: mdSource,
+        rawDownloadedAt: now,
+        rawSource: source,
+        rawDiagnostics: data.diagnostics,
+        introductionText: '',
+        methodologyText: '',
+        resultsText: '',
+        resumeText: '',
+        conclusionText: '',
+      });
+
+      // Automatic hybrid selective-page AI refinement: sends ONLY flagged visual/table/formula/corrupted pages
+      const visualPagesCount = data.diagnostics?.visualPagesDetected?.length ?? 0;
+      if (pdfBlob && visualPagesCount > 0) {
+        updateArticle(article.id, {
+          scrapeNote: pick(
+            `PDF salvo. Refinando ${visualPagesCount}/${data.diagnostics?.pageCount || '?'} página(s) visuais (figuras/tabelas/fórmulas) via ${selectedModelRef.current}...`,
+            `PDF saved. Refining ${visualPagesCount}/${data.diagnostics?.pageCount || '?'} visual page(s) (figures/tables/formulas) via ${selectedModelRef.current}...`
+          ),
+        });
+        try {
+          await handleRefineArticleVisualPagesWithAi(article, savedRawRecord, data.pdfToken);
+        } catch (aiErr) {
+          // Non-destructive fallback: local Markdown remains saved and ready
+          const warnMsg = aiErr instanceof Error ? aiErr.message : 'Falha temporária da IA.';
+          updateArticle(article.id, {
+            scrapeNote: `${data.note || 'PDF + Markdown local salvos.'} (${pick('Refino visual adiado', 'Visual refinement deferred')}: ${warnMsg})`,
+          });
+        }
+      }
+
+      return 'downloaded';
+    } catch (err) {
+      updateArticle(article.id, {
+        scrapeStatus: 'error',
+        scrapeNote: err instanceof Error ? err.message : 'Falha ao baixar artigo bruto.',
+      });
+      return 'error';
+    }
+  };
+
+  const handleStartRawDownloadBatch = async (ids: string[]) => {
+    if (ids.length === 0 || isRawBatchRunning) return;
+    setGlobalError(null);
+    cancelRawBatchRef.current = false;
+    setIsRawBatchRunning(true);
+
+    const articleMap = new Map(activeProjectRef.current.articles.map((a) => [a.id, a]));
+    const candidateArticles = ids
+      .map((id) => articleMap.get(id))
+      .filter((a): a is ArticleRecord => Boolean(a));
+    const { unique: dedupedArticles } =
+      deduplicateArticleRecordsFirstOccurrence(candidateArticles);
+    const dedupedIds = dedupedArticles.map((a) => a.id);
+
+    if (dedupedIds.length === 0) {
+      setIsRawBatchRunning(false);
+      return;
+    }
+
+    const limit: BatchConcurrency = batchConcurrencyRef.current;
+    let nextIndex = 0;
+    let doneCount = 0;
+    let activeCount = 0;
+    let latestTitle = '';
+
+    const syncProgress = () => {
+      setRawBatchProgress({
+        done: doneCount,
+        total: dedupedIds.length,
+        activeCount,
+        currentTitle: latestTitle,
+      });
+    };
+
+    syncProgress();
+
+    const workerCount = Math.min(limit, dedupedIds.length);
+    const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
+      (async () => {
+        if (workerIdx > 0) {
+          await new Promise((resolve) => setTimeout(resolve, workerIdx * 250));
+        }
+
+        while (!cancelRawBatchRef.current) {
+          const currentIdx = nextIndex;
+          if (currentIdx >= dedupedIds.length) break;
+          nextIndex += 1;
+
+          const art = articleMap.get(dedupedIds[currentIdx]);
+          if (!art) {
+            doneCount += 1;
+            syncProgress();
+            continue;
+          }
+
+          activeCount += 1;
+          latestTitle = art.title;
+          syncProgress();
+
+          await downloadRawSingle(art);
+
+          activeCount = Math.max(0, activeCount - 1);
+          doneCount += 1;
+          syncProgress();
+
+          if (!cancelRawBatchRef.current && nextIndex < dedupedIds.length) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+          }
+        }
+      })()
+    );
+
+    await Promise.all(workers);
+    setIsRawBatchRunning(false);
+  };
+
+  const handleStopRawDownloadBatch = () => {
+    cancelRawBatchRef.current = true;
+  };
+
+  // Stage 2: Pure Raw Single PDF Upload (ZERO AI, ZERO section slicing)
+  const handleUploadRawManualPdf = async (article: ArticleRecord, file: File) => {
+    setGlobalError(null);
+    const projId = activeProjectRef.current.id;
+    updateArticle(article.id, {
+      scrapeStatus: 'downloading',
+      scrapeNote: pick(
+        `Salvando PDF bruto "${file.name}" e verificando integridade...`,
+        `Saving raw PDF "${file.name}" and verifying integrity...`
+      ),
+    });
+
+    try {
+      const formData = new FormData();
+      formData.append('pdf', file);
+
+      const res = await safeFetchJson<{
+        filename?: string;
+        pdfBytes?: number;
+        rawText?: string;
+        rawTextLength?: number;
+        rawMarkdown?: string;
+        rawMarkdownLength?: number;
+        pageMarkdowns?: string[];
+        markdownSource?: MarkdownSourceMode;
+        diagnostics?: PdfExtractionDiagnostics;
+        inferredTitle?: string;
+        inferredDoi?: string;
+        inferredAbstract?: string;
+        note?: string;
+        error?: string;
+      }>('/api/articles/parse-raw-pdf', {
+        method: 'POST',
+        body: formData,
+      });
+
+      if (!res.ok || !res.data) {
+        throw new Error(res.error || 'Falha ao ler PDF bruto.');
+      }
+
+      const now = new Date().toISOString();
+      const rawMarkdown = res.data.rawMarkdown || res.data.rawText || '';
+      const rawMarkdownLength =
+        res.data.rawMarkdownLength ?? res.data.rawTextLength ?? rawMarkdown.length;
+      const mdSource: MarkdownSourceMode = res.data.markdownSource || 'local_library';
+
+      const savedRawRecord: RawArticleRecord = {
+        key: makeRawArticleKey(projId, article.id),
+        projectId: projId,
+        articleId: article.id,
+        source: 'manual_pdf',
+        hasPdf: true,
+        pdfFilename: file.name,
+        pdfSizeBytes: file.size,
+        pdfBlob: file,
+        rawText: rawMarkdown,
+        rawTextLength: rawMarkdownLength,
+        rawMarkdown,
+        rawMarkdownLength,
+        pageMarkdowns: res.data.pageMarkdowns,
+        markdownSource: mdSource,
+        diagnostics: res.data.diagnostics,
+        downloadedAt: now,
+      };
+
+      await saveRawArticle(savedRawRecord);
+
+      updateArticle(article.id, {
+        abstract: article.abstract || res.data.inferredAbstract || '',
+        doi: article.doi || res.data.inferredDoi || '',
+        contentSource: 'manual_pdf',
+        scrapeStatus: article.analysis ? 'completed' : 'downloaded',
+        scrapeNote:
+          res.data.note ||
+          `PDF "${file.name}" + Markdown (.md) estrutural salvos localmente (pronto para Etapa 3).`,
+        rawDownloaded: true,
+        rawHasPdf: true,
+        rawPdfFilename: file.name,
+        rawPdfBytes: file.size,
+        rawTextLength: rawMarkdownLength,
+        rawMarkdownLength,
+        markdownSource: mdSource,
+        rawDownloadedAt: now,
+        rawSource: 'manual_pdf',
+        rawDiagnostics: res.data.diagnostics,
+        introductionText: '',
+        methodologyText: '',
+        resultsText: '',
+        resumeText: '',
+        conclusionText: '',
+      });
+
+      // Automatic hybrid selective-page AI refinement for flagged visual/table/formula/corrupted pages
+      const visualPagesCount = res.data.diagnostics?.visualPagesDetected?.length ?? 0;
+      if (visualPagesCount > 0) {
+        updateArticle(article.id, {
+          scrapeNote: pick(
+            `PDF "${file.name}" salvo. Refinando ${visualPagesCount}/${res.data.diagnostics?.pageCount || '?'} página(s) visuais via ${selectedModelRef.current}...`,
+            `PDF "${file.name}" saved. Refining ${visualPagesCount}/${res.data.diagnostics?.pageCount || '?'} visual page(s) via ${selectedModelRef.current}...`
+          ),
+        });
+        try {
+          await handleRefineArticleVisualPagesWithAi(article, savedRawRecord);
+        } catch (aiErr) {
+          const warnMsg = aiErr instanceof Error ? aiErr.message : 'Falha temporária da IA.';
+          updateArticle(article.id, {
+            scrapeNote: `${res.data.note || 'PDF + Markdown local salvos.'} (${pick('Refino visual adiado', 'Visual refinement deferred')}: ${warnMsg})`,
+          });
+        }
+      }
+    } catch (err) {
+      updateArticle(article.id, {
+        scrapeStatus: 'error',
+        scrapeNote: err instanceof Error ? err.message : 'Erro ao salvar PDF bruto.',
+      });
+    }
+  };
+
+  // Selective Page-Only Multimodal Refinement: sends ONLY flagged visual/table/formula/corrupted pages
+  const handleRefineArticleVisualPagesWithAi = async (
+    article: ArticleRecord,
+    rawOverride?: RawArticleRecord,
+    serverPdfToken?: string
+  ): Promise<RawArticleRecord | null> => {
+    const projId = activeProjectRef.current.id;
+    const raw = rawOverride || (await getRawArticle(projId, article.id));
+    if (!raw || !raw.hasPdf || !raw.pdfBlob) {
+      throw new Error(
+        pick(
+          'Nenhum PDF original encontrado localmente para refinar páginas visuais.',
+          'No locally saved original PDF found to refine visual pages.'
+        )
+      );
+    }
+
+    const visualSignals = raw.diagnostics?.visualPagesDetected || [];
+    const targetPageNumbers = visualSignals.map((v) => v.pageNumber);
+
+    const formData = new FormData();
+    if (serverPdfToken) {
+      // Reuse server-cached large PDF buffer to avoid re-uploading > 18 MB over proxy
+      formData.append('pdfToken', serverPdfToken);
+    } else {
+      formData.append('pdf', raw.pdfBlob, raw.pdfFilename || `${article.id}.pdf`);
+    }
+    formData.append('model', selectedModelRef.current);
+    formData.append('allowFallback', String(allowFallbackRef.current));
+    if (targetPageNumbers.length > 0) {
+      formData.append('pageNumbers', JSON.stringify(targetPageNumbers));
+    }
+    if (visualSignals.length > 0) {
+      formData.append('visualPagesDetected', JSON.stringify(visualSignals));
+    }
+    if (raw.pageMarkdowns && raw.pageMarkdowns.length > 0) {
+      formData.append('pageMarkdowns', JSON.stringify(raw.pageMarkdowns));
+    }
+    if (typeof raw.diagnostics?.removedSpuriousLinksCount === 'number') {
+      formData.append('removedSpuriousLinksCount', String(raw.diagnostics.removedSpuriousLinksCount));
+    }
+    if (typeof raw.diagnostics?.identityMatchScore === 'number') {
+      formData.append('identityMatchScore', String(raw.diagnostics.identityMatchScore));
+    }
+
+    const res = await safeFetchJson<{
+      rawMarkdown?: string;
+      rawMarkdownLength?: number;
+      pageMarkdowns?: string[];
+      markdownSource?: MarkdownSourceMode;
+      diagnostics?: PdfExtractionDiagnostics;
+      introductionText?: string;
+      methodologyText?: string;
+      resultsText?: string;
+      resumeText?: string;
+      conclusionText?: string;
+      note?: string;
+      error?: string;
+    }>('/api/articles/refine-pdf-pages-ai', {
+      method: 'POST',
+      body: formData,
+    });
+
+    if (!res.ok || !res.data?.rawMarkdown) {
+      throw new Error(
+        res.error ||
+          pick(
+            'Falha ao refinar páginas visuais para Markdown via IA.',
+            'Failed to refine visual pages to Markdown via AI.'
+          )
+      );
+    }
+
+    const refinedMd = res.data.rawMarkdown;
+    const refinedLen = res.data.rawMarkdownLength ?? refinedMd.length;
+    const nextSource: MarkdownSourceMode = res.data.markdownSource || 'hybrid_ai';
+    const nextRawRecord: RawArticleRecord = {
+      ...raw,
+      rawText: refinedMd,
+      rawTextLength: refinedLen,
+      rawMarkdown: refinedMd,
+      rawMarkdownLength: refinedLen,
+      pageMarkdowns: res.data.pageMarkdowns || raw.pageMarkdowns,
+      markdownSource: nextSource,
+      diagnostics: res.data.diagnostics || raw.diagnostics,
+    };
+
+    await saveRawArticle(nextRawRecord);
+
+    updateArticle(article.id, {
+      rawTextLength: refinedLen,
+      rawMarkdownLength: refinedLen,
+      markdownSource: nextSource,
+      rawDiagnostics: res.data.diagnostics || article.rawDiagnostics,
+      introductionText: res.data.introductionText ?? '',
+      methodologyText: res.data.methodologyText ?? '',
+      resultsText: res.data.resultsText ?? '',
+      resumeText: res.data.resumeText ?? '',
+      conclusionText: res.data.conclusionText ?? '',
+      scrapeNote: res.data.note || article.scrapeNote,
+    });
+
+    return nextRawRecord;
+  };
+
+  // Optional / Corrupted-Font Multimodal PDF -> Markdown Refinement (cached persistently in IndexedDB)
+  const handleRefineArticleMarkdownWithAi = async (
+    article: ArticleRecord
+  ): Promise<RawArticleRecord | null> => {
+    const projId = activeProjectRef.current.id;
+    const raw = await getRawArticle(projId, article.id);
+    if (!raw || !raw.hasPdf || !raw.pdfBlob) {
+      throw new Error(
+        pick(
+          'Nenhum PDF original encontrado localmente para refinar em Markdown.',
+          'No locally saved original PDF found to refine into Markdown.'
+        )
+      );
+    }
+
+    const formData = new FormData();
+    formData.append('pdf', raw.pdfBlob, raw.pdfFilename || `${article.id}.pdf`);
+    formData.append('model', selectedModelRef.current);
+    formData.append('allowFallback', String(allowFallbackRef.current));
+    if (raw.diagnostics?.pageCount) {
+      formData.append('pageCount', String(raw.diagnostics.pageCount));
+    }
+
+    const res = await safeFetchJson<{
+      rawMarkdown?: string;
+      rawMarkdownLength?: number;
+      markdownSource?: MarkdownSourceMode;
+      diagnostics?: PdfExtractionDiagnostics;
+      introductionText?: string;
+      methodologyText?: string;
+      resultsText?: string;
+      resumeText?: string;
+      conclusionText?: string;
+      note?: string;
+      error?: string;
+    }>('/api/articles/pdf-to-markdown-ai', {
+      method: 'POST',
+      body: formData,
+    });
+
+    if (!res.ok || !res.data?.rawMarkdown) {
+      throw new Error(
+        res.error ||
+          pick(
+            'Falha ao refinar o PDF original para Markdown via IA multimodal.',
+            'Failed to refine original PDF to Markdown via multimodal AI.'
+          )
+      );
+    }
+
+    const refinedMd = res.data.rawMarkdown;
+    const refinedLen = res.data.rawMarkdownLength ?? refinedMd.length;
+    const nextRawRecord: RawArticleRecord = {
+      ...raw,
+      rawText: refinedMd,
+      rawTextLength: refinedLen,
+      rawMarkdown: refinedMd,
+      rawMarkdownLength: refinedLen,
+      markdownSource: 'ai_multimodal',
+      diagnostics: res.data.diagnostics || raw.diagnostics,
+    };
+
+    await saveRawArticle(nextRawRecord);
+
+    updateArticle(article.id, {
+      rawTextLength: refinedLen,
+      rawMarkdownLength: refinedLen,
+      markdownSource: 'ai_multimodal',
+      rawDiagnostics: res.data.diagnostics || article.rawDiagnostics,
+      introductionText: res.data.introductionText ?? '',
+      methodologyText: res.data.methodologyText ?? '',
+      resultsText: res.data.resultsText ?? '',
+      resumeText: res.data.resumeText ?? '',
+      conclusionText: res.data.conclusionText ?? '',
+      scrapeNote: res.data.note || article.scrapeNote,
+    });
+
+    return nextRawRecord;
+  };
+
+  // Stage 3: On-Demand Treatment from Saved Raw Article (.md) (uses preserved original PDF if font encoding is broken)
+  const ensureSectionsPreparedFromRaw = async (
+    article: ArticleRecord,
+    force = false
+  ): Promise<{
+    introductionText?: string;
+    methodologyText?: string;
+    resultsText?: string;
+    resumeText?: string;
+    conclusionText: string;
+    prepared: boolean;
+  } | null> => {
+    const existingConclusion = article.conclusionText?.trim() || '';
+    const hasLegacyCorruptedAppendixConclusion =
+      /\{\s*(?:TITLE|ABSTRACT|KEYWORDS)\s*\}/i.test(existingConclusion) ||
+      /Prompts\s+for\s+GenAI\s+Robots/i.test(existingConclusion);
+
+    const alreadyHasSections = Boolean(
+      (existingConclusion && !hasLegacyCorruptedAppendixConclusion) ||
+        article.methodologyText?.trim() ||
+        article.resultsText?.trim()
+    );
+    if (!force && alreadyHasSections && !hasLegacyCorruptedAppendixConclusion) {
+      return {
+        introductionText: article.introductionText,
+        methodologyText: article.methodologyText,
+        resultsText: article.resultsText,
+        resumeText: article.resumeText,
+        conclusionText: article.conclusionText || '',
+        prepared: false,
+      };
+    }
+
+    const projId = activeProjectRef.current.id;
+    const raw = await getRawArticle(projId, article.id);
+    if (!raw) return null;
+
+    const resolveLatestMarkdown = (rec: RawArticleRecord): string => {
+      if (rec.rawMarkdown && rec.rawMarkdown.trim().length > 0) {
+        return rec.rawMarkdown;
+      }
+      if (rec.pageMarkdowns && rec.pageMarkdowns.length > 0) {
+        return rec.pageMarkdowns
+          .map((p) => (p ?? '').trim())
+          .filter((p) => p.length > 0)
+          .join('\n\n');
+      }
+      return rec.rawText || '';
+    };
+
+    const status = raw.diagnostics?.integrityStatus;
+    const needsMultimodalPdf =
+      raw.markdownSource !== 'ai_multimodal' &&
+      raw.markdownSource !== 'hybrid_ai' &&
+      (status === 'corrupted_encoding' || status === 'scanned_or_empty') &&
+      raw.hasPdf &&
+      Boolean(raw.pdfBlob);
+
+    if (needsMultimodalPdf && raw.pdfBlob) {
+      const refined =
+        (raw.diagnostics?.visualPagesDetected?.length ?? 0) > 0
+          ? await handleRefineArticleVisualPagesWithAi(article, raw)
+          : await handleRefineArticleMarkdownWithAi(article);
+      if (!refined) return null;
+      const sourceText = resolveLatestMarkdown(refined);
+      const segRes = await safeFetchJson<{
+        introductionText?: string;
+        methodologyText?: string;
+        resultsText?: string;
+        resumeText?: string;
+        conclusionText?: string;
+        matchedConclusionHeading?: boolean;
+        hasExplicitConclusion?: boolean;
+        extractionSource?: 'structural_md' | 'ai_fallback';
+        note?: string;
+        error?: string;
+      }>('/api/articles/extract-sections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawText: sourceText,
+          model: selectedModelRef.current,
+          allowFallback: allowFallbackRef.current,
+          useAiFallback: true,
+        }),
+      });
+
+      const prepared = {
+        introductionText: segRes.data?.introductionText ?? '',
+        methodologyText: segRes.data?.methodologyText ?? '',
+        resultsText: segRes.data?.resultsText ?? '',
+        resumeText: segRes.data?.resumeText ?? '',
+        conclusionText: segRes.data?.conclusionText ?? '',
+        prepared: true,
+      };
+
+      updateArticle(article.id, {
+        introductionText: prepared.introductionText,
+        methodologyText: prepared.methodologyText,
+        resultsText: prepared.resultsText,
+        resumeText: prepared.resumeText,
+        conclusionText: prepared.conclusionText,
+        scrapeNote:
+          segRes.data?.note ||
+          pick(
+            'Seções científicas extraídas e substituídas a partir do novo arquivo .md salvo.',
+            'Scientific sections extracted and replaced from the newly saved .md file.'
+          ),
+      });
+      return prepared;
+    }
+
+    const sourceContent = resolveLatestMarkdown(raw);
+    if (sourceContent.trim().length >= 40) {
+      const segRes = await safeFetchJson<{
+        introductionText?: string;
+        methodologyText?: string;
+        resultsText?: string;
+        resumeText?: string;
+        conclusionText?: string;
+        matchedConclusionHeading?: boolean;
+        hasExplicitConclusion?: boolean;
+        extractionSource?: 'structural_md' | 'ai_fallback';
+        note?: string;
+        error?: string;
+      }>('/api/articles/extract-sections', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawText: sourceContent,
+          model: selectedModelRef.current,
+          allowFallback: allowFallbackRef.current,
+          useAiFallback: true,
+        }),
+      });
+
+      if (!segRes.ok || !segRes.data) {
+        throw new Error(
+          segRes.error ||
+            pick(
+              'Falha ao extrair seções do arquivo .md salvo.',
+              'Failed to extract sections from saved .md file.'
+            )
+        );
+      }
+
+      // Strictly overwrite all sections from the new .md (never keeping stale article.*Text)
+      const prepared = {
+        introductionText: segRes.data.introductionText ?? '',
+        methodologyText: segRes.data.methodologyText ?? '',
+        resultsText: segRes.data.resultsText ?? '',
+        resumeText: segRes.data.resumeText ?? '',
+        conclusionText: segRes.data.conclusionText ?? '',
+        prepared: true,
+      };
+
+      updateArticle(article.id, {
+        introductionText: prepared.introductionText,
+        methodologyText: prepared.methodologyText,
+        resultsText: prepared.resultsText,
+        resumeText: prepared.resumeText,
+        conclusionText: prepared.conclusionText,
+        scrapeNote:
+          segRes.data.note ||
+          pick(
+            'Seções científicas extraídas e substituídas a partir do arquivo .md salvo na Etapa 2.',
+            'Scientific sections extracted and replaced from the .md file saved in Stage 2.'
+          ),
+      });
+      return prepared;
+    }
+
+    return null;
+  };
+
+  const handleExtractSectionsFromRaw = async (article: ArticleRecord) => {
+    setGlobalError(null);
+    const prepared = await ensureSectionsPreparedFromRaw(article, true);
+    if (!prepared) {
+      throw new Error(
+        pick(
+          'Nenhum arquivo bruto encontrado localmente para este artigo. Baixe-o primeiro na Etapa 2.',
+          'No local raw article found for this paper. Download it in Stage 2 first.'
+        )
+      );
+    }
+  };
+
+  // Batch OpenAlex Citation Enrichment
+  const handleEnrichCitations = async () => {
+    const list = activeProjectRef.current.articles;
+    if (list.length === 0 || isEnrichingCitations) return;
+    setGlobalError(null);
+    setIsEnrichingCitations(true);
+
+    try {
+      const lookupPayload = list.map((a) => ({ id: a.id, doi: a.doi, title: a.title }));
+      const res = await safeFetchJson<{
+        enriched?: Array<{
+          id: string;
+          citationCount?: number;
+          referenceCount?: number;
+          oaPdfUrl?: string;
+          doi?: string;
+          venue?: string;
+          year?: string;
+        }>;
+        error?: string;
+      }>('/api/articles/enrich-citations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: lookupPayload }),
+      });
+
+      let enrichedList = res.ok && Array.isArray(res.data?.enriched) ? res.data.enriched : [];
+      if (enrichedList.length === 0 && lookupPayload.length > 0) {
+        // Automatic browser-IP fallback when server shared IP hits OpenAlex HTTP 429
+        enrichedList = await enrichCitationsOpenAlexBrowser(lookupPayload);
+      }
+
+      if (!res.ok && enrichedList.length === 0) {
+        throw new Error(
+          res.error ||
+            pick(
+              'Erro ao consultar citações no OpenAlex.',
+              'Failed to enrich citations from OpenAlex.'
+            )
+        );
+      }
+
+      const byId = new Map(enrichedList.map((item) => [item.id, item]));
+      const now = new Date().toISOString();
+      const weights = scoringWeightsRef.current;
+
+      updateActiveProject((prev) => ({
+        ...prev,
+        articles: prev.articles.map((art) => {
+          const hit = byId.get(art.id);
+          if (!hit) return art;
+          const nextArt: ArticleRecord = {
+            ...art,
+            citationCount:
+              typeof hit.citationCount === 'number' ? hit.citationCount : art.citationCount,
+            referenceCount:
+              typeof hit.referenceCount === 'number' ? hit.referenceCount : art.referenceCount,
+            citationUpdatedAt: now,
+            resolvedUrl: art.resolvedUrl || hit.oaPdfUrl,
+            doi: art.doi || hit.doi || '',
+            venue: art.venue || hit.venue || '',
+            year: art.year || hit.year || '',
+          };
+          nextArt.scoreBreakdown = computePaperScore(nextArt, weights);
+          return nextArt;
+        }),
+      }));
+    } catch (err) {
+      setGlobalError(
+        err instanceof Error
+          ? err.message
+          : pick('Falha ao atualizar citações.', 'Failed to update citations.')
+      );
+    } finally {
+      setIsEnrichingCitations(false);
+    }
+  };
+
+  // Single-article conclusion analysis (used by Amalfitano workflow and manual inspection)
   const analyzeArticle = async (
     article: ArticleRecord,
     conclusionOverride?: string,
@@ -458,7 +1933,6 @@ export default function App() {
     const conclusionText = conclusionOverride ?? article.conclusionText;
     updateArticle(article.id, { scrapeStatus: 'analyzing' });
 
-    // Single-pass academic English analysis & 1st PDF screening
     const analyzeResult = await safeFetchJson<{ analysis?: ArticleAnalysis; error?: string }>(
       '/api/articles/analyze',
       {
@@ -495,10 +1969,9 @@ export default function App() {
       throw new Error(errMsg);
     }
 
-    const englishAnalysis = analyzeResult.data.analysis;
     updateArticle(article.id, {
       conclusionText,
-      analysis: englishAnalysis,
+      analysis: analyzeResult.data.analysis,
       scrapeStatus: 'completed',
     });
   };
@@ -510,15 +1983,36 @@ export default function App() {
     setGlobalError(null);
 
     try {
-      // Smart recovery: if the article already has scraped conclusion text and failed during AI analysis
       if (
         !forceRescrape &&
-        article.scrapeStatus === 'error' &&
         article.conclusionText &&
-        article.conclusionText.trim().length >= 80
+        article.conclusionText.trim().length >= 80 &&
+        (article.scrapeStatus === 'error' ||
+          article.scrapeStatus === 'downloaded' ||
+          article.scrapeStatus === 'pending')
       ) {
         await analyzeArticle(article, article.conclusionText);
         return 'completed';
+      }
+
+      // Stage 3 on-demand treatment: reuse locally saved raw PDF/text from Stage 2 without re-downloading
+      if (!forceRescrape && article.rawDownloaded) {
+        updateArticle(article.id, { scrapeStatus: 'analyzing' });
+        const prepared = await ensureSectionsPreparedFromRaw(article, false);
+        if (prepared && prepared.conclusionText.trim().length >= 40) {
+          await analyzeArticle(
+            {
+              ...article,
+              introductionText: prepared.introductionText,
+              methodologyText: prepared.methodologyText,
+              resultsText: prepared.resultsText,
+              resumeText: prepared.resumeText,
+              conclusionText: prepared.conclusionText,
+            },
+            prepared.conclusionText
+          );
+          return 'completed';
+        }
       }
 
       updateArticle(article.id, { scrapeStatus: 'scraping', scrapeNote: undefined });
@@ -528,7 +2022,9 @@ export default function App() {
         contentSource?: ArticleRecord['contentSource'];
         resolvedUrl?: string;
         conclusionText?: string;
+        introductionText?: string;
         methodologyText?: string;
+        resultsText?: string;
         resumeText?: string;
         note?: string;
         error?: string;
@@ -565,7 +2061,9 @@ export default function App() {
         contentSource,
         resolvedUrl: scrapeData.resolvedUrl,
         conclusionText: scrapeData.conclusionText,
+        introductionText: scrapeData.introductionText || article.introductionText,
         methodologyText: scrapeData.methodologyText || article.methodologyText,
+        resultsText: scrapeData.resultsText || article.resultsText,
         resumeText: scrapeData.resumeText || article.resumeText,
         scrapeNote: scrapeData.note,
         scrapeStatus: 'analyzing',
@@ -575,7 +2073,9 @@ export default function App() {
         {
           ...article,
           conclusionText: scrapeData.conclusionText,
+          introductionText: scrapeData.introductionText || article.introductionText,
           methodologyText: scrapeData.methodologyText || article.methodologyText,
+          resultsText: scrapeData.resultsText || article.resultsText,
           resumeText: scrapeData.resumeText || article.resumeText,
           contentSource,
         },
@@ -597,7 +2097,20 @@ export default function App() {
     cancelBatchRef.current = false;
     setIsBatchRunning(true);
 
-    const articleMap = new Map(workspace.articles.map((a) => [a.id, a]));
+    const articleMap = new Map(activeProject.articles.map((a) => [a.id, a]));
+    // Pre-download Set guard: strip duplicate canonical Title/DOI before scraping or downloading PDFs
+    const candidateArticles = ids
+      .map((id) => articleMap.get(id))
+      .filter((a): a is ArticleRecord => Boolean(a));
+    const { unique: dedupedArticles } =
+      deduplicateArticleRecordsFirstOccurrence(candidateArticles);
+    const dedupedIds = dedupedArticles.map((a) => a.id);
+
+    if (dedupedIds.length === 0) {
+      setIsBatchRunning(false);
+      return;
+    }
+
     const initialLimit: BatchConcurrency = batchConcurrency;
     let effectiveLimit: BatchConcurrency = initialLimit;
     let downgraded = false;
@@ -609,7 +2122,7 @@ export default function App() {
     const syncProgress = () => {
       setBatchProgress({
         done: doneCount,
-        total: ids.length,
+        total: dedupedIds.length,
         activeCount,
         currentTitle: latestTitle,
         downgradedToSingle: downgraded,
@@ -619,23 +2132,20 @@ export default function App() {
 
     syncProgress();
 
-    const workerCount = Math.min(initialLimit, ids.length);
+    const workerCount = Math.min(initialLimit, dedupedIds.length);
     const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
       (async () => {
-        // Stagger initial launches so simultaneous requests do not spike rate limits
         if (workerIdx > 0) {
           await new Promise((resolve) => setTimeout(resolve, workerIdx * 350));
         }
 
         while (!cancelBatchRef.current) {
-          // Adaptive circuit-breaker: if downgraded to 1x, extra workers exit cleanly
           if (workerIdx >= effectiveLimit) break;
-
           const currentIdx = nextIndex;
-          if (currentIdx >= ids.length) break;
+          if (currentIdx >= dedupedIds.length) break;
           nextIndex += 1;
 
-          const art = articleMap.get(ids[currentIdx]);
+          const art = articleMap.get(dedupedIds[currentIdx]);
           if (!art) {
             doneCount += 1;
             syncProgress();
@@ -651,7 +2161,6 @@ export default function App() {
           activeCount = Math.max(0, activeCount - 1);
           doneCount += 1;
 
-          // Auto-downgrade to 1x sequential mode on real API/network error (paywall is expected, not an error)
           if (outcome === 'error' && effectiveLimit > 1) {
             effectiveLimit = 1;
             downgraded = true;
@@ -659,7 +2168,7 @@ export default function App() {
 
           syncProgress();
 
-          if (!cancelBatchRef.current && nextIndex < ids.length && workerIdx < effectiveLimit) {
+          if (!cancelBatchRef.current && nextIndex < dedupedIds.length && workerIdx < effectiveLimit) {
             await new Promise((resolve) =>
               setTimeout(resolve, effectiveLimit === 1 ? 750 : 450)
             );
@@ -676,30 +2185,32 @@ export default function App() {
     cancelBatchRef.current = true;
   };
 
-  const syncManualPdfStatus = () => {
-    setManualPdfStatus({
-      active: manualPdfActiveWorkersRef.current,
-      queued: manualPdfQueueRef.current.length,
-      downgradedToSingle: manualPdfDowngradedRef.current,
-    });
-  };
-
+  // Unified Validator: Questions + Scientific Coherence + Composite Score
   const validateSingleArticle = async (
     article: ArticleRecord
   ): Promise<'completed' | 'error'> => {
     setGlobalError(null);
     const questions = validationQuestionsRef.current;
+    const criteria = coherenceCriteriaRef.current;
     const defaultFields = validationDefaultFieldsRef.current;
     const activeQuestions = questions.filter((q) => q.enabled && q.text.trim().length > 0);
-    if (activeQuestions.length === 0) {
-      setGlobalError('Cadastre e ative pelo menos uma pergunta no validador antes de executar.');
+    const activeCriteria = criteria.filter((c) => c.enabled && c.label.trim().length > 0);
+
+    if (activeQuestions.length === 0 && activeCriteria.length === 0) {
+      setGlobalError(
+        pick(
+          'Ative ao menos uma pergunta ou critério de coerência científica antes de validar.',
+          'Enable at least one validation question or scientific coherence criterion first.'
+        )
+      );
       return 'error';
     }
 
-    const signature = computeValidationSignature(questions, defaultFields);
+    const signature = computeValidationSignature(questions, defaultFields, criteria);
     updateArticle(article.id, {
       questionValidation: {
         answers: article.questionValidation?.answers || [],
+        coherence: article.questionValidation?.coherence,
         fieldsEvaluated: article.questionValidation?.fieldsEvaluated || [],
         questionsSignature: signature,
         modelUsed: article.questionValidation?.modelUsed,
@@ -710,26 +2221,108 @@ export default function App() {
     });
 
     try {
-      let workingConclusion = article.conclusionText || '';
+      let workingIntro = article.introductionText || '';
       let workingMethodology = article.methodologyText || '';
+      let workingResults = article.resultsText || '';
       let workingResume = article.resumeText || '';
+      let workingConclusion = article.conclusionText || '';
+      let workingFullMarkdown = '';
+      let workingMarkdownSource: MarkdownSourceMode | undefined = article.markdownSource;
 
-      const needsFullText = activeQuestions.some((q) => {
-        const eff = getEffectiveQuestionFields(q, defaultFields);
-        return (
-          eff.length === 0 ||
-          eff.includes('resume') ||
-          eff.includes('conclusion') ||
-          eff.includes('methodology')
-        );
-      });
+      const projId = activeProjectRef.current.id;
+      let localRaw = await getRawArticle(projId, article.id);
 
-      // Optionally scrape full-text sections automatically if not fetched yet
+      // Automatic one-time selective page AI recovery if visual/formula/table/corrupted pages were not yet refined
       if (
-        validationAutoScrapeRef.current &&
-        needsFullText &&
-        !workingConclusion.trim() &&
+        localRaw &&
+        localRaw.hasPdf &&
+        localRaw.pdfBlob &&
+        localRaw.markdownSource !== 'ai_multimodal' &&
+        localRaw.markdownSource !== 'hybrid_ai'
+      ) {
+        const hasPendingVisualPages = (localRaw.diagnostics?.visualPagesDetected?.length ?? 0) > 0;
+        const isPhysicallyUnreadable =
+          localRaw.diagnostics?.integrityStatus === 'corrupted_encoding' ||
+          localRaw.diagnostics?.integrityStatus === 'scanned_or_empty';
+
+        if (hasPendingVisualPages) {
+          try {
+            const recovered = await handleRefineArticleVisualPagesWithAi(article, localRaw);
+            if (recovered) localRaw = recovered;
+          } catch {
+            // If physically unreadable and selective retry failed, fall back to full multimodal once
+            if (isPhysicallyUnreadable) {
+              const fullRecovered = await handleRefineArticleMarkdownWithAi(article);
+              if (fullRecovered) localRaw = fullRecovered;
+            }
+          }
+        } else if (isPhysicallyUnreadable) {
+          const fullRecovered = await handleRefineArticleMarkdownWithAi(article);
+          if (fullRecovered) localRaw = fullRecovered;
+        }
+      }
+
+      if (localRaw) {
+        workingFullMarkdown = localRaw.rawMarkdown || localRaw.rawText || '';
+        workingMarkdownSource = localRaw.markdownSource || workingMarkdownSource;
+      }
+
+      const requestedBodySections = new Set<ValidationFieldKey>();
+      for (const q of activeQuestions) {
+        const eff = getEffectiveQuestionFields(q, defaultFields);
+        for (const f of eff) {
+          if (
+            f === 'introduction' ||
+            f === 'methodology' ||
+            f === 'results' ||
+            f === 'resume' ||
+            f === 'conclusion'
+          ) {
+            requestedBodySections.add(f);
+          }
+        }
+      }
+
+      const hasSelectedBodySections = requestedBodySections.size > 0;
+      const missingAnyRequestedSection =
+        (requestedBodySections.has('introduction') && !workingIntro.trim()) ||
+        (requestedBodySections.has('methodology') && !workingMethodology.trim()) ||
+        (requestedBodySections.has('results') && !workingResults.trim()) ||
+        (requestedBodySections.has('resume') && !workingResume.trim()) ||
+        (requestedBodySections.has('conclusion') && !workingConclusion.trim());
+      const hasNoExtractedSectionsYet =
+        !workingIntro.trim() &&
         !workingMethodology.trim() &&
+        !workingResults.trim() &&
+        !workingConclusion.trim();
+
+      const needsFullText =
+        activeCriteria.length > 0 ||
+        hasSelectedBodySections ||
+        activeQuestions.some((q) => getEffectiveQuestionFields(q, defaultFields).length === 0);
+
+      // Hidden automatic section extraction from saved .MD/PDF during validation whenever sections are selected or needed
+      if (
+        workingFullMarkdown.trim().length >= 40 &&
+        (hasSelectedBodySections || (needsFullText && hasNoExtractedSectionsYet))
+      ) {
+        const prepared = await ensureSectionsPreparedFromRaw(
+          article,
+          hasSelectedBodySections || missingAnyRequestedSection
+        );
+        if (prepared) {
+          workingIntro = prepared.introductionText ?? '';
+          workingMethodology = prepared.methodologyText ?? '';
+          workingResults = prepared.resultsText ?? '';
+          workingResume = prepared.resumeText ?? '';
+          workingConclusion = prepared.conclusionText ?? '';
+        }
+      }
+
+      if (
+        needsFullText &&
+        !workingFullMarkdown.trim() &&
+        (!workingConclusion.trim() || missingAnyRequestedSection) &&
         article.scrapeStatus === 'pending' &&
         (article.url || article.doi || article.title)
       ) {
@@ -737,9 +2330,11 @@ export default function App() {
           status?: string;
           contentSource?: ArticleRecord['contentSource'];
           resolvedUrl?: string;
-          conclusionText?: string;
+          introductionText?: string;
           methodologyText?: string;
+          resultsText?: string;
           resumeText?: string;
+          conclusionText?: string;
           note?: string;
         }>('/api/articles/scrape', {
           method: 'POST',
@@ -753,15 +2348,19 @@ export default function App() {
 
         if (scrapeRes.ok && scrapeRes.data) {
           if (scrapeRes.data.status === 'extracted') {
-            workingConclusion = scrapeRes.data.conclusionText || workingConclusion;
+            workingIntro = scrapeRes.data.introductionText || workingIntro;
             workingMethodology = scrapeRes.data.methodologyText || workingMethodology;
+            workingResults = scrapeRes.data.resultsText || workingResults;
             workingResume = scrapeRes.data.resumeText || workingResume;
+            workingConclusion = scrapeRes.data.conclusionText || workingConclusion;
             updateArticle(article.id, {
               contentSource: scrapeRes.data.contentSource || 'direct_html',
               resolvedUrl: scrapeRes.data.resolvedUrl || article.resolvedUrl,
-              conclusionText: workingConclusion,
+              introductionText: workingIntro || undefined,
               methodologyText: workingMethodology || undefined,
+              resultsText: workingResults || undefined,
               resumeText: workingResume || undefined,
+              conclusionText: workingConclusion,
               scrapeNote: scrapeRes.data.note || article.scrapeNote,
             });
           } else if (scrapeRes.data.status === 'paywall') {
@@ -773,59 +2372,84 @@ export default function App() {
         }
       }
 
+      const proj = activeProjectRef.current;
       const valRes = await safeFetchJson<{
-        answers?: ArticleRecord['questionValidation'] extends infer T
-          ? T extends { answers: infer A }
-            ? A
-            : never
-          : never;
+        answers?: QuestionValidationAnswer[];
+        coherence?: CoherenceEvaluation;
         fieldsEvaluated?: ValidationFieldKey[];
         modelUsed?: string;
         error?: string;
-      }>('/api/articles/validate-questions', {
+      }>('/api/articles/validate-unified', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          projectContext: {
+            name: proj.name,
+            researchTopic: proj.researchTopic,
+            researchObjective: proj.researchObjective,
+          },
           article: {
             title: article.title,
             abstract: article.abstract,
             keywords: article.keywords,
+            introductionText: workingIntro,
+            methodologyText: workingMethodology,
+            resultsText: workingResults,
             resumeText: workingResume || article.analysis?.summary || '',
             conclusionText: workingConclusion,
-            methodologyText: workingMethodology,
+            fullMarkdown: workingFullMarkdown,
+            markdownSource: workingMarkdownSource,
           },
           questions: activeQuestions,
+          coherenceCriteria: activeCriteria,
           defaultFields,
           model: selectedModelRef.current,
           allowFallback: allowFallbackRef.current,
         }),
       });
 
-      if (!valRes.ok || !valRes.data || !Array.isArray(valRes.data.answers)) {
-        throw new Error(valRes.error || 'Falha ao validar perguntas do artigo.');
+      if (!valRes.ok || !valRes.data) {
+        throw new Error(
+          valRes.error ||
+            pick(
+              'Falha ao executar validação unificada do artigo.',
+              'Failed to execute unified article validation.'
+            )
+        );
       }
 
+      const nextValidation = {
+        status: 'completed' as const,
+        answers: Array.isArray(valRes.data.answers) ? valRes.data.answers : [],
+        coherence: valRes.data.coherence,
+        fieldsEvaluated: valRes.data.fieldsEvaluated || [],
+        questionsSignature: signature,
+        modelUsed: valRes.data.modelUsed,
+        validatedAt: new Date().toISOString(),
+      };
+
+      const updatedForScore: ArticleRecord = {
+        ...article,
+        questionValidation: nextValidation,
+      };
+      const scoreBreakdown = computePaperScore(updatedForScore, scoringWeightsRef.current);
+
       updateArticle(article.id, {
-        questionValidation: {
-          status: 'completed',
-          answers: valRes.data.answers,
-          fieldsEvaluated: valRes.data.fieldsEvaluated || [],
-          questionsSignature: signature,
-          modelUsed: valRes.data.modelUsed,
-          validatedAt: new Date().toISOString(),
-        },
+        questionValidation: nextValidation,
+        scoreBreakdown,
       });
       return 'completed';
     } catch (err) {
       updateArticle(article.id, {
         questionValidation: {
           answers: article.questionValidation?.answers || [],
+          coherence: article.questionValidation?.coherence,
           fieldsEvaluated: article.questionValidation?.fieldsEvaluated || [],
           questionsSignature: article.questionValidation?.questionsSignature || '',
           modelUsed: article.questionValidation?.modelUsed,
           validatedAt: article.questionValidation?.validatedAt,
           status: 'error',
-          errorNote: err instanceof Error ? err.message : 'Erro ao validar perguntas.',
+          errorNote: err instanceof Error ? err.message : 'Erro ao validar artigo.',
         },
       });
       return 'error';
@@ -838,7 +2462,20 @@ export default function App() {
     cancelValidationBatchRef.current = false;
     setIsValidatingBatch(true);
 
-    const articleMap = new Map(workspace.articles.map((a) => [a.id, a]));
+    const articleMap = new Map(activeProject.articles.map((a) => [a.id, a]));
+    // Pre-download/validation Set guard: strip duplicate canonical Title/DOI before auto-scraping PDFs
+    const candidateArticles = ids
+      .map((id) => articleMap.get(id))
+      .filter((a): a is ArticleRecord => Boolean(a));
+    const { unique: dedupedArticles } =
+      deduplicateArticleRecordsFirstOccurrence(candidateArticles);
+    const dedupedIds = dedupedArticles.map((a) => a.id);
+
+    if (dedupedIds.length === 0) {
+      setIsValidatingBatch(false);
+      return;
+    }
+
     const initialLimit: BatchConcurrency = batchConcurrency;
     let effectiveLimit: BatchConcurrency = initialLimit;
     let downgraded = false;
@@ -850,7 +2487,7 @@ export default function App() {
     const syncProgress = () => {
       setValidationProgress({
         done: doneCount,
-        total: ids.length,
+        total: dedupedIds.length,
         activeCount,
         currentTitle: latestTitle,
         downgradedToSingle: downgraded,
@@ -860,7 +2497,7 @@ export default function App() {
 
     syncProgress();
 
-    const workerCount = Math.min(initialLimit, ids.length);
+    const workerCount = Math.min(initialLimit, dedupedIds.length);
     const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
       (async () => {
         if (workerIdx > 0) {
@@ -869,12 +2506,11 @@ export default function App() {
 
         while (!cancelValidationBatchRef.current) {
           if (workerIdx >= effectiveLimit) break;
-
           const currentIdx = nextIndex;
-          if (currentIdx >= ids.length) break;
+          if (currentIdx >= dedupedIds.length) break;
           nextIndex += 1;
 
-          const art = articleMap.get(ids[currentIdx]);
+          const art = articleMap.get(dedupedIds[currentIdx]);
           if (!art) {
             doneCount += 1;
             syncProgress();
@@ -899,12 +2535,11 @@ export default function App() {
 
           if (
             !cancelValidationBatchRef.current &&
-            nextIndex < ids.length &&
+            nextIndex < dedupedIds.length &&
             workerIdx < effectiveLimit
           ) {
-            await new Promise((resolve) =>
-              setTimeout(resolve, effectiveLimit === 1 ? 750 : 450)
-            );
+            const delayMs = outcome === 'error' ? 2200 : effectiveLimit === 1 ? 850 : 500;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
           }
         }
       })()
@@ -916,6 +2551,15 @@ export default function App() {
 
   const handleStopValidationBatch = () => {
     cancelValidationBatchRef.current = true;
+  };
+
+  // Manual single-row PDF upload queue
+  const syncManualPdfStatus = () => {
+    setManualPdfStatus({
+      active: manualPdfActiveWorkersRef.current,
+      queued: manualPdfQueueRef.current.length,
+      downgradedToSingle: manualPdfDowngradedRef.current,
+    });
   };
 
   const processSingleManualPdfJob = async (job: {
@@ -939,9 +2583,11 @@ export default function App() {
       formData.append('allowFallback', String(allowFallbackRef.current));
 
       const uploadResult = await safeFetchJson<{
-        conclusionText?: string;
+        introductionText?: string;
         methodologyText?: string;
+        resultsText?: string;
         resumeText?: string;
+        conclusionText?: string;
         note?: string;
         error?: string;
       }>('/api/articles/upload-pdf', {
@@ -955,30 +2601,38 @@ export default function App() {
         !uploadResult.ok ||
         (!uploadResult.data?.conclusionText &&
           !uploadResult.data?.methodologyText &&
+          !uploadResult.data?.resultsText &&
+          !uploadResult.data?.introductionText &&
           !uploadResult.data?.resumeText)
       ) {
         throw new Error(uploadResult.error || 'Falha ao ler o arquivo PDF.');
       }
 
-      const extractedConclusion = uploadResult.data.conclusionText || article.conclusionText || '';
+      const extractedIntro = uploadResult.data.introductionText || article.introductionText;
       const extractedMethodology =
-        uploadResult.data.methodologyText || article.methodologyText || undefined;
-      const extractedResume = uploadResult.data.resumeText || article.resumeText || undefined;
+        uploadResult.data.methodologyText || article.methodologyText;
+      const extractedResults = uploadResult.data.resultsText || article.resultsText;
+      const extractedResume = uploadResult.data.resumeText || article.resumeText;
+      const extractedConclusion = uploadResult.data.conclusionText || article.conclusionText || '';
 
       const updatedArticle: ArticleRecord = {
         ...article,
-        conclusionText: extractedConclusion,
+        introductionText: extractedIntro,
         methodologyText: extractedMethodology,
+        resultsText: extractedResults,
         resumeText: extractedResume,
+        conclusionText: extractedConclusion,
         contentSource: 'manual_pdf',
         scrapeNote: uploadResult.data.note,
       };
 
       if (triggerValidator) {
         updateArticle(article.id, {
-          conclusionText: extractedConclusion,
+          introductionText: extractedIntro,
           methodologyText: extractedMethodology,
+          resultsText: extractedResults,
           resumeText: extractedResume,
+          conclusionText: extractedConclusion,
           contentSource: 'manual_pdf',
           scrapeNote: uploadResult.data.note,
           scrapeStatus: article.analysis ? 'completed' : 'pending',
@@ -987,9 +2641,11 @@ export default function App() {
       }
 
       updateArticle(article.id, {
-        conclusionText: extractedConclusion,
+        introductionText: extractedIntro,
         methodologyText: extractedMethodology,
+        resultsText: extractedResults,
         resumeText: extractedResume,
+        conclusionText: extractedConclusion,
         contentSource: 'manual_pdf',
         scrapeNote: uploadResult.data.note,
         scrapeStatus: 'analyzing',
@@ -1055,16 +2711,13 @@ export default function App() {
 
   const handleUploadManualPdf = (article: ArticleRecord, file: File) => {
     setGlobalError(null);
-    // Avoid duplicating an upload for the exact same article already being processed
     if (manualPdfActiveIdsRef.current.has(article.id)) return;
-
-    // Replace any pending queued file for this same article
     manualPdfQueueRef.current = manualPdfQueueRef.current.filter(
       (item) => item.article.id !== article.id
     );
 
     const session = workspaceSessionRef.current;
-    const triggerValidator = articlesSubTabRef.current === 'validator';
+    const triggerValidator = true;
     manualPdfQueueRef.current.push({ article, file, session, triggerValidator });
 
     updateArticle(article.id, {
@@ -1077,14 +2730,16 @@ export default function App() {
   };
 
   const handleGenerateSample = (percentage: number) => {
-    const analyzed = workspace.articles.filter((a) => a.analysis);
+    const analyzed = activeProject.articles.filter(
+      (a) => a.analysis || a.questionValidation?.status === 'completed'
+    );
     if (analyzed.length === 0) return;
 
     const targetCount = Math.max(1, Math.ceil((analyzed.length * percentage) / 100));
     const shuffled = [...analyzed].sort(() => Math.random() - 0.5);
     const chosenIds = new Set(shuffled.slice(0, targetCount).map((a) => a.id));
 
-    setWorkspace((prev) => ({
+    updateActiveProject((prev) => ({
       ...prev,
       articles: prev.articles.map((a) => ({
         ...a,
@@ -1093,10 +2748,23 @@ export default function App() {
     }));
   };
 
+  // Domain-Agnostic Structured Synthesis (McLuhan's Tetrad + Synthesized Points Table)
   const handleRunSynthesis = async () => {
-    const analyzed = workspace.articles.filter((a) => a.analysis);
-    if (analyzed.length === 0) {
-      setGlobalError('Analise ao menos um artigo antes de gerar a síntese da Tétrade e Tabela A1–A10.');
+    const proj = activeProjectRef.current;
+    const eligible = proj.articles.filter(
+      (a) =>
+        Boolean(a.analysis) ||
+        a.questionValidation?.status === 'completed' ||
+        a.conclusionText.trim().length >= 60 ||
+        a.abstract.trim().length >= 60
+    );
+    if (eligible.length === 0) {
+      setGlobalError(
+        pick(
+          'Valide, analise ou importe o resumo/conclusão de ao menos um artigo antes de gerar a Tétrade e a Tabela Sintetizada.',
+          'Validate, analyze, or import at least one article with an abstract or conclusion before synthesizing the Tetrad and Synthesized Table.'
+        )
+      );
       return;
     }
 
@@ -1123,21 +2791,33 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          articles: analyzed,
+          articles: eligible,
+          projectContext: {
+            projectName: proj.name,
+            researchTopic: proj.researchTopic,
+            researchObjective: proj.researchObjective,
+          },
+          existingTetrad: proj.tetrad,
+          existingTable: proj.augmentationTable,
           model: selectedModelRef.current,
           allowFallback: allowFallbackRef.current,
         }),
       });
       if (!synResult.ok || !synResult.data?.synthesis) {
-        throw new Error(synResult.error || 'Falha ao consolidar Tétrade e Tabela A1–A10.');
+        throw new Error(
+          synResult.error ||
+            pick(
+              'Falha ao consolidar a Tétrade e a Tabela Sintetizada.',
+              'Failed to synthesize the Tetrad and Synthesized Table.'
+            )
+        );
       }
 
       const syn = synResult.data.synthesis;
-      const validIds = new Set(analyzed.map((a) => a.id));
+      const validIds = new Set(eligible.map((a) => a.id));
       const cleanIds = (arr: unknown): string[] =>
         Array.isArray(arr) ? arr.map(String).filter((id) => validIds.has(id)) : [];
 
-      // Merge Tetrad updates onto baseline while preserving researcher-added items
       const existingMap = new Map<
         string,
         {
@@ -1151,171 +2831,208 @@ export default function App() {
         if (u?.id) existingMap.set(String(u.id), u);
       }
 
-      const mergedBaselineTetrad: TetradItem[] = BASELINE_TETRAD.map((baseItem) => {
-        const update = existingMap.get(baseItem.id);
-        if (!update) {
-          return { ...baseItem, status: 'baseline', supportingArticleIds: [], accepted: true };
-        }
-        const isUpdated = update.status === 'updated' && Boolean(update.updatedLabel);
-        return {
-          ...baseItem,
-          originalLabel: baseItem.label,
-          label: isUpdated && update.updatedLabel ? update.updatedLabel : baseItem.label,
-          status: isUpdated ? 'updated' : 'reinforced',
-          changeExplanation: update.changeExplanation || '',
-          supportingArticleIds: cleanIds(update.supportingArticleIds),
-          accepted: true,
-        };
-      });
-
       const validQuadrants = new Set<TetradQuadrant>([
         'enhances',
         'reverses',
         'retrieves',
         'obsolesces',
       ]);
-      const generatedNewTetrad: TetradItem[] = (syn.newTetradItems || [])
-        .filter((n: Record<string, unknown>) =>
-          validQuadrants.has(String(n.quadrant).toLowerCase() as TetradQuadrant)
-        )
-        .map((n: Record<string, unknown>, idx: number) => ({
-          id: `tet-new-${idx + 1}`,
-          quadrant: String(n.quadrant).toLowerCase() as TetradQuadrant,
-          category: n.category ? String(n.category) : undefined,
-          label: String(n.label || ''),
-          status: 'new' as const,
-          changeExplanation: String(n.changeExplanation || ''),
-          supportingArticleIds: cleanIds(n.supportingArticleIds),
-          accepted: true,
-        }));
-
-      // Merge Table A1-A10 updates
       const tableUpdateMap = new Map<string, Record<string, unknown>>();
       for (const tu of syn.tableUpdates || []) {
         if (tu?.code) tableUpdateMap.set(String(tu.code).toUpperCase(), tu);
       }
 
-      const mergedTable: AugmentationRow[] = BASELINE_AUGMENTATION_TABLE.map((baseRow) => {
-        const upd = tableUpdateMap.get(baseRow.code);
-        if (!upd) {
-          return { ...baseRow, supportingArticleIds: [], hasChanges: false, decision: 'unchanged' };
-        }
-        const hasChanges = Boolean(upd.hasChanges);
+      const stamp = Date.now();
+      updateActiveProject((prev) => {
+        const wasCleanTable = prev.augmentationTable.length === 0;
+        const mergedExistingTetrad: TetradItem[] = prev.tetrad.map((baseItem) => {
+          const update = existingMap.get(baseItem.id);
+          if (!update) return baseItem;
+          const isUpdated = update.status === 'updated' && Boolean(update.updatedLabel);
+          const mergedSupport = Array.from(
+            new Set([...baseItem.supportingArticleIds, ...cleanIds(update.supportingArticleIds)])
+          );
+          return {
+            ...baseItem,
+            originalLabel: baseItem.originalLabel || baseItem.label,
+            label: isUpdated && update.updatedLabel ? update.updatedLabel : baseItem.label,
+            status: isUpdated ? 'updated' : 'reinforced',
+            changeExplanation: update.changeExplanation || baseItem.changeExplanation || '',
+            supportingArticleIds: mergedSupport,
+            accepted: true,
+          };
+        });
+
+        const generatedNewTetrad: TetradItem[] = (syn.newTetradItems || [])
+          .filter((n: Record<string, unknown>) =>
+            validQuadrants.has(String(n.quadrant).toLowerCase() as TetradQuadrant)
+          )
+          .map((n: Record<string, unknown>, idx: number) => ({
+            id: `tet-syn-${stamp}-${idx + 1}`,
+            quadrant: String(n.quadrant).toLowerCase() as TetradQuadrant,
+            category: n.category ? String(n.category) : undefined,
+            label: String(n.label || '').trim(),
+            status: 'new' as const,
+            changeExplanation: String(n.changeExplanation || ''),
+            supportingArticleIds: cleanIds(n.supportingArticleIds),
+            accepted: true,
+          }))
+          .filter((it) => it.label.length > 0);
+
+        const mergedExistingTable: AugmentationRow[] = prev.augmentationTable.map((baseRow) => {
+          const upd = tableUpdateMap.get(baseRow.code.toUpperCase());
+          if (!upd) return baseRow;
+          const hasChanges = Boolean(upd.hasChanges);
+          const mergedSupport = Array.from(
+            new Set([...baseRow.supportingArticleIds, ...cleanIds(upd.supportingArticleIds)])
+          );
+          return {
+            ...baseRow,
+            hasChanges,
+            proposedChallenge:
+              hasChanges && upd.proposedChallenge
+                ? String(upd.proposedChallenge)
+                : baseRow.originalChallenge || baseRow.proposedChallenge,
+            proposedOpportunity:
+              hasChanges && upd.proposedOpportunity
+                ? String(upd.proposedOpportunity)
+                : baseRow.originalOpportunity || baseRow.proposedOpportunity,
+            changeRationale: String(upd.changeRationale || baseRow.changeRationale || ''),
+            supportingArticleIds: mergedSupport,
+            decision: hasChanges ? 'pending' : baseRow.decision,
+          };
+        });
+
+        const usedCodes = new Set(mergedExistingTable.map((r) => r.code.toUpperCase()));
+        const usesAPrefix =
+          mergedExistingTable.length > 0 &&
+          mergedExistingTable.every((r) => /^A\d+$/i.test(r.code));
+        const nextPrefix = usesAPrefix ? 'A' : 'P';
+        let seq = mergedExistingTable.length + 1;
+
+        const addedTableRows: AugmentationRow[] = (syn.newTableRows || [])
+          .map((nr: Record<string, unknown>) => {
+            let candidateCode = String(nr.code || '').trim().toUpperCase();
+            if (!candidateCode || usedCodes.has(candidateCode)) {
+              while (usedCodes.has(`${nextPrefix}${seq}`)) seq += 1;
+              candidateCode = `${nextPrefix}${seq++}`;
+            }
+            usedCodes.add(candidateCode);
+
+            const challenge = String(nr.proposedChallenge || '').trim();
+            const opportunity = String(nr.proposedOpportunity || '').trim();
+
+            return {
+              code: candidateCode,
+              form: String(nr.form || 'Synthesized Dimension').trim(),
+              tetradSource: nr.tetradSource ? String(nr.tetradSource) : undefined,
+              isNew: true,
+              originalChallenge: wasCleanTable ? challenge : '',
+              originalOpportunity: wasCleanTable ? opportunity : '',
+              proposedChallenge: challenge,
+              proposedOpportunity: opportunity,
+              hasChanges: !wasCleanTable,
+              changeRationale: String(nr.changeRationale || ''),
+              supportingArticleIds: cleanIds(nr.supportingArticleIds),
+              decision: wasCleanTable ? ('accepted' as const) : ('pending' as const),
+            };
+          })
+          .filter((r) => r.form.length > 0);
+
         return {
-          ...baseRow,
-          hasChanges,
-          proposedChallenge:
-            hasChanges && upd.proposedChallenge
-              ? String(upd.proposedChallenge)
-              : baseRow.originalChallenge,
-          proposedOpportunity:
-            hasChanges && upd.proposedOpportunity
-              ? String(upd.proposedOpportunity)
-              : baseRow.originalOpportunity,
-          changeRationale: String(upd.changeRationale || ''),
-          supportingArticleIds: cleanIds(upd.supportingArticleIds),
-          decision: hasChanges ? 'pending' : 'unchanged',
+          ...prev,
+          tetrad: [...mergedExistingTetrad, ...generatedNewTetrad],
+          augmentationTable: [...mergedExistingTable, ...addedTableRows],
+          tetradChangeSummary: syn.tetradChangeSummary || prev.tetradChangeSummary || '',
+          tableChangeSummary: syn.tableChangeSummary || prev.tableChangeSummary || '',
+          lastSynthesizedAt: new Date().toISOString(),
         };
       });
 
-      const addedTableRows: AugmentationRow[] = (syn.newTableRows || []).map(
-        (nr: Record<string, unknown>, idx: number) => ({
-          code: String(nr.code || `A${11 + idx}`).toUpperCase(),
-          form: String(nr.form || 'New GenAI Augmentation Dimension'),
-          tetradSource: nr.tetradSource ? String(nr.tetradSource) : undefined,
-          isNew: true,
-          originalChallenge: '',
-          originalOpportunity: '',
-          proposedChallenge: String(nr.proposedChallenge || ''),
-          proposedOpportunity: String(nr.proposedOpportunity || ''),
-          hasChanges: true,
-          changeRationale: String(nr.changeRationale || ''),
-          supportingArticleIds: cleanIds(nr.supportingArticleIds),
-          decision: 'pending',
-        })
-      );
-
-      setWorkspace((prev) => ({
-        ...prev,
-        tetrad: [...mergedBaselineTetrad, ...generatedNewTetrad],
-        augmentationTable: [...mergedTable, ...addedTableRows],
-        tetradChangeSummary: syn.tetradChangeSummary || '',
-        tableChangeSummary: syn.tableChangeSummary || '',
-        lastSynthesizedAt: new Date().toISOString(),
-      }));
-
-      if (activeSection === 'articles') {
-        setActiveSection('tetrad');
-      }
+      if (activeSection === 'articles') setActiveSection('tetrad');
     } catch (err) {
       setGlobalError(
-        err instanceof Error ? err.message : 'Erro ao atualizar síntese da Tétrade e Tabela.'
+        err instanceof Error
+          ? err.message
+          : pick(
+              'Erro ao atualizar síntese da Tétrade e Tabela.',
+              'Failed to update Tetrad and Synthesized Table.'
+            )
       );
     } finally {
       setIsSynthesizing(false);
     }
   };
 
-  const handleToggleTetradAccept = (id: string) => {
-    setWorkspace((prev) => ({
+  const handleToggleTetradAccept = (id: string) =>
+    updateActiveProject((prev) => ({
       ...prev,
       tetrad: prev.tetrad.map((it) => (it.id === id ? { ...it, accepted: !it.accepted } : it)),
     }));
-  };
 
-  const handleUpdateTetradItem = (id: string, patch: Partial<TetradItem>) => {
-    setWorkspace((prev) => ({
+  const handleUpdateTetradItem = (id: string, patch: Partial<TetradItem>) =>
+    updateActiveProject((prev) => ({
       ...prev,
       tetrad: prev.tetrad.map((it) => (it.id === id ? { ...it, ...patch } : it)),
     }));
-  };
 
-  const handleAddManualTetradItem = (item: Omit<TetradItem, 'id'>) => {
-    const id = `tet-manual-${Date.now()}`;
-    setWorkspace((prev) => ({
+  const handleAddManualTetradItem = (item: Omit<TetradItem, 'id'>) =>
+    updateActiveProject((prev) => ({
       ...prev,
-      tetrad: [...prev.tetrad, { ...item, id }],
+      tetrad: [...prev.tetrad, { ...item, id: `tet-manual-${Date.now()}` }],
     }));
-  };
 
-  const handleUpdateTableRow = (code: string, patch: Partial<AugmentationRow>) => {
-    setWorkspace((prev) => ({
+  const handleDeleteTetradItem = (id: string) =>
+    updateActiveProject((prev) => ({
+      ...prev,
+      tetrad: prev.tetrad.filter((it) => it.id !== id),
+    }));
+
+  const handleUpdateTableRow = (code: string, patch: Partial<AugmentationRow>) =>
+    updateActiveProject((prev) => ({
       ...prev,
       augmentationTable: prev.augmentationTable.map((r) =>
         r.code === code ? { ...r, ...patch } : r
       ),
     }));
-  };
 
-  const handleResetWorkspace = () => {
-    cancelBatchRef.current = true;
-    cancelValidationBatchRef.current = true;
-    workspaceSessionRef.current += 1;
-    manualPdfQueueRef.current = [];
-    manualPdfActiveIdsRef.current.clear();
-    manualPdfDowngradedRef.current = false;
-    setManualPdfStatus({ active: 0, queued: 0, downgradedToSingle: false });
-    setIsBatchRunning(false);
-    setIsValidatingBatch(false);
-    setSelectedArticleId(null);
-    setWorkspace(createInitialWorkspace());
-    setConfirmResetOpen(false);
-    setActiveSection('import');
-  };
+  const handleAddManualTableRow = (row: AugmentationRow) =>
+    updateActiveProject((prev) => ({
+      ...prev,
+      augmentationTable: [...prev.augmentationTable, row],
+    }));
 
-  const handleRestoreWorkspace = (restored: ResearchWorkspaceState) => {
-    cancelBatchRef.current = true;
-    cancelValidationBatchRef.current = true;
-    workspaceSessionRef.current += 1;
-    manualPdfQueueRef.current = [];
-    manualPdfActiveIdsRef.current.clear();
-    manualPdfDowngradedRef.current = false;
-    setManualPdfStatus({ active: 0, queued: 0, downgradedToSingle: false });
-    setIsBatchRunning(false);
-    setIsValidatingBatch(false);
-    setSelectedArticleId(null);
-    setGlobalError(null);
-    setWorkspace(restored);
+  const handleDeleteTableRow = (code: string) =>
+    updateActiveProject((prev) => ({
+      ...prev,
+      augmentationTable: prev.augmentationTable.filter((r) => r.code !== code),
+    }));
+
+  // Synthesis Studio handlers
+  const handleChangeBaseDocuments = (next: BaseDocumentSpec[]) =>
+    updateActiveProject((prev) => ({ ...prev, baseDocuments: next }));
+
+  const handleChangeCustomViews = (next: CustomSynthesisView[]) =>
+    updateActiveProject((prev) => ({ ...prev, customViews: next }));
+
+  const handleApplySuggestedQuestions = (
+    suggested: Array<{ code: string; text: string; criteria?: string }>
+  ) => {
+    updateActiveProject((prev) => {
+      const existing = prev.validationQuestions || [];
+      let nextIdx = existing.length + 1;
+      const added: ValidationQuestion[] = suggested.map((s) => ({
+        id: `q-base-${Date.now()}-${nextIdx}`,
+        code: `Q${nextIdx++}`,
+        text: s.text,
+        criteria: s.criteria,
+        enabled: true,
+      }));
+      return {
+        ...prev,
+        validationQuestions: [...existing, ...added],
+      };
+    });
   };
 
   const handleRenewLocalSession = async () => {
@@ -1323,18 +3040,59 @@ export default function App() {
     try {
       const res = await initLocalSession(true);
       setLocalSessionActive(res.sessionActive);
-      if (res.provider) {
-        setProviderStatus(res.provider);
-      }
-      if (!res.ok && res.error) {
-        setGlobalError(res.error);
-      }
+      if (res.provider) setProviderStatus(res.provider);
+      if (!res.ok && res.error) setGlobalError(res.error);
     } finally {
       setIsRenewingSession(false);
     }
   };
 
-  const currentNav = NAV_ITEMS.find((n) => n.id === activeSection) || NAV_ITEMS[0];
+  const handleVerifyAndUnlockGemini = async (): Promise<{ ok: boolean; configured: boolean }> => {
+    setIsRenewingSession(true);
+    try {
+      const res = await initLocalSession(true);
+      setLocalSessionActive(res.sessionActive);
+      if (res.provider) setProviderStatus(res.provider);
+      return {
+        ok: res.ok,
+        configured: Boolean(res.provider?.configured),
+      };
+    } finally {
+      setIsRenewingSession(false);
+    }
+  };
+
+  const isStructuredProject = isStructuredTetradTemplate(activeProject.templateKind);
+
+  const visibleNavItems = useMemo(
+    () => ALL_NAV_ITEMS.filter((item) => !item.structuredOnly || isStructuredProject),
+    [isStructuredProject]
+  );
+
+  const currentNav =
+    visibleNavItems.find((n) => n.id === activeSection) || visibleNavItems[0];
+
+  if (!dbReady) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex items-center justify-center text-xs text-[#64748B]">
+        {pick('Inicializando Papyr...', 'Initializing Papyr...')}
+      </div>
+    );
+  }
+
+  if (projects.length === 0) {
+    return (
+      <FirstRunOnboardingView
+        providerStatus={providerStatus}
+        localSessionActive={localSessionActive}
+        isRenewingSession={isRenewingSession}
+        onProviderStatusChange={setProviderStatus}
+        onVerifyAndUnlockGemini={handleVerifyAndUnlockGemini}
+        onCreateFirstProject={handleCreateFirstProjectFromOnboarding}
+        onRestoreBackup={handleRestoreAllProjects}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex">
@@ -1347,15 +3105,15 @@ export default function App() {
         />
       )}
 
-      {/* Sidebar Navigation (256px) */}
+      {/* Sidebar Navigation (264px) */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-white border-r border-[#E2E8F0] flex flex-col transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-66 bg-white border-r border-[#E2E8F0] flex flex-col transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:shrink-0 lg:translate-x-0 ${
           mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="h-14 px-5 border-b border-[#E2E8F0] flex items-center justify-between">
+        <div className="h-14 px-5 border-b border-[#E2E8F0] flex items-center justify-between shrink-0">
           <span className="font-display text-base font-bold tracking-tight text-[#0F172A] whitespace-nowrap shrink-0">
-            Sinteze SDLC
+            Papyr
           </span>
           <button
             type="button"
@@ -1367,54 +3125,136 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1">
-          {NAV_ITEMS.map((item) => {
+        {/* Multi-Project Switcher */}
+        <div className="p-3 border-b border-[#E2E8F0] bg-[#F8FAFC]/70 space-y-2 shrink-0">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[#64748B]">
+            <span className="inline-flex items-center gap-1.5">
+              <FolderKanban className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              {pick('Projeto Ativo', 'Active Project')}
+            </span>
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={openEditProjectModal}
+                className="inline-flex items-center gap-1 text-[#475569] hover:text-[#1D4ED8] hover:underline font-medium"
+                title={pick('Editar nome e tema do projeto', 'Edit project name and topic')}
+              >
+                <Pencil className="w-3 h-3" />
+                {pick('Editar', 'Edit')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setNewProjectModalOpen(true)}
+                className="inline-flex items-center gap-1 text-[#1D4ED8] hover:underline font-semibold"
+              >
+                <FolderPlus className="w-3 h-3" />
+                {pick('Novo', 'New')}
+              </button>
+            </div>
+          </div>
+
+          <select
+            value={activeProject.id}
+            onChange={(e) => handleSelectProject(e.target.value)}
+            aria-label={pick('Selecionar projeto de pesquisa', 'Select research project')}
+            className="w-full h-8 px-2 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md focus:outline-none focus:border-[#1D4ED8]"
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name} ({p.articles.length})
+              </option>
+            ))}
+          </select>
+
+          <div className="flex items-center justify-between text-[11px] text-[#64748B]">
+            <span className="truncate">
+              {isStructuredProject
+                ? pick('Modelo: Síntese Estruturada', 'Template: Structured Synthesis')
+                : pick('Modelo: Pesquisa Livre', 'Template: Open Research')}
+            </span>
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteProjectOpen(true)}
+              className="text-[#94A3B8] hover:text-[#B91C1C] shrink-0"
+              title={pick('Excluir projeto atual', 'Delete current project')}
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Navigation Links */}
+        <nav className="flex-1 overflow-y-auto p-3 space-y-1">
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const isActive = activeSection === item.id;
+            const lockInfo = getSectionLockInfo(item.id);
             const countText =
-              item.id === 'articles' && workspace.articles.length > 0
-                ? `${analyzedCount}/${workspace.articles.length}`
+              item.id === 'download' && activeProject.articles.length > 0
+                ? `${downloadedValidCount}/${activeProject.articles.length}`
+                : item.id === 'articles' && activeProject.articles.length > 0
+                ? `${downloadedAndValidatedCount}/${activeProject.articles.length}`
+                : item.id === 'synthesis'
+                ? String((activeProject.customViews || []).length || '')
                 : item.id === 'tetrad'
-                ? String(
-                    workspace.tetrad.filter((t) => t.status === 'new' || t.status === 'updated')
-                      .length || ''
-                  )
+                ? String(activeProject.tetrad.length || '')
                 : item.id === 'table'
-                ? String(
-                    workspace.augmentationTable.filter((r) => r.hasChanges || r.isNew).length || ''
-                  )
+                ? String(activeProject.augmentationTable.length || '')
                 : '';
 
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setActiveSection(item.id);
-                  setMobileMenuOpen(false);
-                }}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-md transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-[#EFF6FF] text-[#1D4ED8]'
-                    : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0 truncate">
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{pick(item.labelPt, item.labelEn)}</span>
-                </span>
-                {countText && (
-                  <span className="text-xs font-mono tabular-nums text-[#64748B] shrink-0">
-                    {countText}
-                  </span>
+              <React.Fragment key={item.id}>
+                {item.id === 'backup' && (
+                  <div className="my-2 border-t border-[#E2E8F0]" aria-hidden="true" />
                 )}
-              </button>
+                <button
+                  type="button"
+                  disabled={lockInfo.locked}
+                  aria-disabled={lockInfo.locked}
+                  title={
+                    lockInfo.locked
+                      ? pick(lockInfo.reasonPt, lockInfo.reasonEn)
+                      : pick(item.labelPt, item.labelEn)
+                  }
+                  onClick={() => {
+                    if (lockInfo.locked) return;
+                    setActiveSection(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-sm font-medium rounded-md transition-colors text-left ${
+                    lockInfo.locked
+                      ? 'text-[#94A3B8] cursor-not-allowed opacity-85'
+                      : isActive
+                      ? 'bg-[#EFF6FF] text-[#1D4ED8]'
+                      : 'text-[#475569] hover:bg-[#F8FAFC] hover:text-[#0F172A]'
+                  }`}
+                >
+                  <span className="flex items-start gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="min-w-0 flex flex-col">
+                      <span className="truncate">{pick(item.labelPt, item.labelEn)}</span>
+                      {lockInfo.locked && (
+                        <span className="text-[10px] font-normal text-[#94A3B8] leading-tight truncate">
+                          {pick(lockInfo.shortHintPt, lockInfo.shortHintEn)}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                  {lockInfo.locked ? (
+                    <Lock className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                  ) : countText ? (
+                    <span className="text-xs font-mono tabular-nums text-[#64748B] shrink-0">
+                      {countText}
+                    </span>
+                  ) : null}
+                </button>
+              </React.Fragment>
             );
           })}
         </nav>
 
-        <div className="p-4 border-t border-[#E2E8F0] space-y-3 text-xs">
-          {/* Interface Language Selector (PT default / EN optional) */}
+        {/* Sidebar Footer: Language Toggle & Creator Credit */}
+        <div className="p-4 border-t border-[#E2E8F0] space-y-2.5 text-xs shrink-0 bg-white">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-[#64748B] font-medium whitespace-nowrap">
               <Globe className="w-3.5 h-3.5 shrink-0" />
@@ -1450,42 +3290,18 @@ export default function App() {
             </div>
           </div>
 
-          {workspace.articles.length > 0 && (
-            <div>
-              {confirmResetOpen ? (
-                <div className="p-2.5 rounded-md bg-[#FEF2F2] border border-[#FECACA] space-y-2">
-                  <p className="text-[#991B1B] font-medium">
-                    {pick('Limpar sessão local?', 'Clear local session?')}
-                  </p>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleResetWorkspace}
-                      className="px-2.5 py-1 text-white bg-[#B91C1C] rounded text-xs font-medium"
-                    >
-                      {pick('Limpar', 'Clear')}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmResetOpen(false)}
-                      className="px-2 py-1 text-[#475569] text-xs"
-                    >
-                      {pick('Cancelar', 'Cancel')}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmResetOpen(true)}
-                  className="inline-flex items-center gap-1.5 text-[#64748B] hover:text-[#B91C1C] transition-colors"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  {pick('Reiniciar sessão', 'Reset session')}
-                </button>
-              )}
-            </div>
-          )}
+          <div className="pt-2 border-t border-[#F1F5F9] text-[11px] text-[#64748B] flex items-center justify-between gap-1">
+            <span>{pick('Repositório:', 'Repository:')}</span>
+            <a
+              href="https://github.com/drayonrichard/Papyr"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-semibold text-[#1D4ED8] hover:underline truncate"
+              title="https://github.com/drayonrichard/Papyr"
+            >
+              Papyr
+            </a>
+          </div>
         </div>
       </aside>
 
@@ -1503,9 +3319,15 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
             <div className="flex items-center gap-2 text-sm min-w-0">
-              <span className="text-[#64748B] hidden sm:inline whitespace-nowrap">
-                {pick('Pesquisa SDLC', 'SDLC Research')}
-              </span>
+              <button
+                type="button"
+                onClick={openEditProjectModal}
+                title={pick('Editar nome do projeto', 'Edit project name')}
+                className="hidden sm:inline-flex items-center gap-1.5 text-[#64748B] hover:text-[#1D4ED8] transition-colors max-w-[280px] group"
+              >
+                <span className="truncate">{activeProject.name}</span>
+                <Pencil className="w-3 h-3 shrink-0 opacity-60 group-hover:opacity-100" />
+              </button>
               <span className="text-[#CBD5E1] hidden sm:inline" aria-hidden="true">
                 /
               </span>
@@ -1524,16 +3346,36 @@ export default function App() {
               >
                 {pick('Voltar aos Artigos', 'Back to Articles')}
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setActiveSection('export')}
-                className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {pick('Exportar Relatório', 'Export Report')}
-              </button>
-            )}
+            ) : (() => {
+                const exportLock = getSectionLockInfo('export');
+                return (
+                  <button
+                    type="button"
+                    disabled={exportLock.locked}
+                    aria-disabled={exportLock.locked}
+                    title={
+                      exportLock.locked
+                        ? pick(exportLock.reasonPt, exportLock.reasonEn)
+                        : pick('Exportar relatório de pesquisa', 'Export research report')
+                    }
+                    onClick={() => {
+                      if (!exportLock.locked) setActiveSection('export');
+                    }}
+                    className={`inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      exportLock.locked
+                        ? 'bg-[#F1F5F9] text-[#94A3B8] border border-[#E2E8F0] cursor-not-allowed'
+                        : 'text-white bg-[#1D4ED8] hover:bg-[#1E40AF]'
+                    }`}
+                  >
+                    {exportLock.locked ? (
+                      <Lock className="w-3.5 h-3.5" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {pick('Exportar Relatório', 'Export Report')}
+                  </button>
+                );
+              })()}
           </div>
         </header>
 
@@ -1544,8 +3386,8 @@ export default function App() {
               <AlertCircle className="w-4 h-4 shrink-0 text-[#B45309]" />
               <span>
                 {pick(
-                  'A sessão de segurança da janela de visualização expirou. Seus artigos, filtros e análises continuam salvos localmente neste navegador.',
-                  'The preview security session expired. Your articles, filters, and analyses remain saved locally in this browser.'
+                  'A sessão de segurança da janela de visualização expirou. Todos os projetos continuam salvos localmente no IndexedDB.',
+                  'The preview security session expired. All your projects remain saved locally in IndexedDB.'
                 )}
               </span>
             </div>
@@ -1580,45 +3422,92 @@ export default function App() {
 
         {/* Viewport Container */}
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 sm:px-6 py-7">
-          {activeSection === 'import' && (
+          {/* Keep ImportView mounted so Discovery search state never disappears on navigation */}
+          <div className={activeSection === 'import' ? '' : 'hidden'}>
             <ImportView
-              existingCount={workspace.articles.length}
+              projectId={activeProject.id}
+              existingCount={activeProject.articles.length}
+              existingArticles={activeProject.articles}
+              defaultTopic={activeProject.researchTopic}
+              initialDiscoverySession={activeProject.lastDiscoverySession}
+              onPersistDiscoverySession={handlePersistDiscoverySession}
+              onGoToDownloadStep={() => setActiveSection('download')}
+              selectedModel={selectedModel}
+              allowModelFallback={allowModelFallback}
+              defaultTab="discovery"
               onImportArticles={handleImportArticles}
+              onAddDiscoveredPapers={handleAddDiscoveredPapers}
+              onApplyBatchPdfResults={handleApplyBatchPdfResults}
+            />
+          </div>
+
+          {activeSection === 'download' && (
+            <DownloadArticlesView
+              projectId={activeProject.id}
+              projectName={activeProject.name}
+              articles={activeProject.articles}
+              sourceLabel={activeProject.sourceLabel}
+              selectedModel={selectedModel}
+              allowModelFallback={allowModelFallback}
+              isRawBatchRunning={isRawBatchRunning}
+              rawBatchProgress={rawBatchProgress}
+              stage3Unlocked={stage3Unlocked}
+              onStartRawDownloadBatch={handleStartRawDownloadBatch}
+              onStopRawDownloadBatch={handleStopRawDownloadBatch}
+              onDownloadRawSingle={(art) => {
+                void downloadRawSingle(art);
+              }}
+              onUploadRawManualPdf={(art, file) => {
+                void handleUploadRawManualPdf(art, file);
+              }}
+              onApplyRawBatchPdfResults={handleApplyBatchPdfResults}
+              onOpenRawViewer={(art) => setRawViewerArticleId(art.id)}
+              onGoToValidateStep={() => {
+                if (!stage3Unlocked) return;
+                setActiveSection('articles');
+              }}
+              onGoToImportStep={() => setActiveSection('import')}
             />
           )}
 
           {activeSection === 'articles' && (
             <ArticlesView
-              articles={workspace.articles}
-              sourceLabel={workspace.sourceLabel}
-              activeSubTab={articlesSubTab}
-              onChangeSubTab={setArticlesSubTab}
+              projectTemplateKind={activeProject.templateKind}
+              researchTopic={activeProject.researchTopic}
+              researchObjective={activeProject.researchObjective}
+              onChangeResearchContext={handleChangeResearchContext}
+              articles={activeProject.articles}
+              sourceLabel={activeProject.sourceLabel}
               selectedModel={selectedModel}
               allowModelFallback={allowModelFallback}
               batchConcurrency={batchConcurrency}
               onChangeModel={handleModelChange}
               onChangeAllowFallback={handleAllowFallbackChange}
               onChangeBatchConcurrency={handleBatchConcurrencyChange}
-              isBatchRunning={isBatchRunning}
-              batchProgress={batchProgress}
-              manualPdfStatus={manualPdfStatus}
               isSynthesizing={isSynthesizing}
-              onStartBatch={handleStartBatch}
-              onStopBatch={handleStopBatch}
               onSelectArticle={setSelectedArticleId}
-              onScrapeSingle={(art) => {
-                void scrapeAndAnalyzeSingle(art, false);
-              }}
-              onUploadManualPdf={handleUploadManualPdf}
               onGenerateSample={handleGenerateSample}
               onRunSynthesis={handleRunSynthesis}
+              onOpenSynthesisStudio={() => {
+                if (stage4AndExportUnlocked) setActiveSection('synthesis');
+              }}
               onGoToImport={() => setActiveSection('import')}
+              onGoToDownload={() => setActiveSection('download')}
+              onOpenRawViewer={(art) => setRawViewerArticleId(art.id)}
               validationQuestions={validationQuestions}
+              coherenceCriteria={coherenceCriteria}
+              scoringWeights={scoringWeights}
               validationDefaultFields={validationDefaultFields}
               validationAutoScrape={validationAutoScrape}
               onChangeValidationQuestions={handleValidationQuestionsChange}
+              onChangeCoherenceCriteria={handleCoherenceCriteriaChange}
+              onChangeScoringWeights={handleChangeScoringWeights}
               onChangeValidationDefaultFields={handleValidationDefaultFieldsChange}
               onChangeValidationAutoScrape={handleValidationAutoScrapeChange}
+              isEnrichingCitations={isEnrichingCitations}
+              onEnrichCitations={() => {
+                void handleEnrichCitations();
+              }}
               isValidatingBatch={isValidatingBatch}
               validationProgress={validationProgress}
               onStartValidationBatch={handleStartValidationBatch}
@@ -1629,52 +3518,82 @@ export default function App() {
             />
           )}
 
-          {activeSection === 'tetrad' && (
+          {activeSection === 'synthesis' && (
+            <SynthesisStudioView
+              projectName={activeProject.name}
+              researchTopic={activeProject.researchTopic}
+              researchObjective={activeProject.researchObjective}
+              articles={activeProject.articles}
+              baseDocuments={activeProject.baseDocuments || []}
+              customViews={activeProject.customViews || []}
+              selectedModel={selectedModel}
+              allowModelFallback={allowModelFallback}
+              onChangeBaseDocuments={handleChangeBaseDocuments}
+              onChangeCustomViews={handleChangeCustomViews}
+              onApplySuggestedQuestions={handleApplySuggestedQuestions}
+              onInspectArticle={setSelectedArticleId}
+            />
+          )}
+
+          {activeSection === 'tetrad' && isStructuredProject && (
             <TetradView
-              tetrad={workspace.tetrad}
-              articles={workspace.articles}
-              changeSummary={workspace.tetradChangeSummary}
-              lastSynthesizedAt={workspace.lastSynthesizedAt}
+              researchTopic={activeProject.researchTopic}
+              tetrad={activeProject.tetrad}
+              articles={activeProject.articles}
+              changeSummary={activeProject.tetradChangeSummary}
+              lastSynthesizedAt={activeProject.lastSynthesizedAt}
               isSynthesizing={isSynthesizing}
               onRunSynthesis={handleRunSynthesis}
               onToggleAcceptItem={handleToggleTetradAccept}
               onUpdateItem={handleUpdateTetradItem}
               onAddManualItem={handleAddManualTetradItem}
+              onDeleteItem={handleDeleteTetradItem}
               onInspectArticle={setSelectedArticleId}
             />
           )}
 
-          {activeSection === 'table' && (
+          {activeSection === 'table' && isStructuredProject && (
             <AugmentationTableView
-              rows={workspace.augmentationTable}
-              articles={workspace.articles}
-              changeSummary={workspace.tableChangeSummary}
+              researchTopic={activeProject.researchTopic}
+              rows={activeProject.augmentationTable}
+              articles={activeProject.articles}
+              changeSummary={activeProject.tableChangeSummary}
               isSynthesizing={isSynthesizing}
               onRunSynthesis={handleRunSynthesis}
               onUpdateRow={handleUpdateTableRow}
+              onAddManualRow={handleAddManualTableRow}
+              onDeleteRow={handleDeleteTableRow}
               onInspectArticle={setSelectedArticleId}
             />
           )}
 
           {activeSection === 'export' && (
             <ExportView
-              state={workspace}
+              project={activeProject}
+              onOpenBackup={() => setActiveSection('backup')}
+            />
+          )}
+
+          {activeSection === 'backup' && (
+            <BackupSettingsView
+              projects={projects}
+              activeProjectId={activeProject.id}
               providerStatus={providerStatus}
               localSessionActive={localSessionActive}
               isRenewingSession={isRenewingSession}
+              onProviderStatusChange={setProviderStatus}
               onRenewLocalSession={handleRenewLocalSession}
-              onRestoreWorkspace={handleRestoreWorkspace}
+              onRestoreAllProjects={handleRestoreAllProjects}
             />
           )}
         </main>
       </div>
 
-      {/* Article Inspection & Paywall Fallback Drawer */}
+      {/* Article Inspection Drawer */}
       <ArticleDrawer
         article={selectedArticle}
         onClose={() => setSelectedArticleId(null)}
         onUpdateArticle={updateArticle}
-        onUploadManualPdf={handleUploadManualPdf}
         onScrapeAndAnalyze={async (art) => {
           await scrapeAndAnalyzeSingle(art, true);
         }}
@@ -1682,10 +3601,288 @@ export default function App() {
         onValidateQuestions={async (art) => {
           await validateSingleArticle(art);
         }}
-        hasActiveValidationQuestions={validationQuestions.some(
-          (q) => q.enabled && q.text.trim().length > 0
-        )}
+        hasActiveValidationQuestions={
+          validationQuestions.some((q) => q.enabled && q.text.trim().length > 0) ||
+          coherenceCriteria.some((c) => c.enabled && c.label.trim().length > 0)
+        }
+        onOpenRawViewer={(art) => setRawViewerArticleId(art.id)}
+        onExtractSectionsFromRaw={handleExtractSectionsFromRaw}
+        onGoToDownload={() => setActiveSection('download')}
       />
+
+      {/* Stage 2 In-App Document Viewer Modal (Original PDF + Rendered/Source Markdown .md) */}
+      <RawArticleViewerModal
+        projectId={activeProject.id}
+        article={rawViewerArticle}
+        onClose={() => setRawViewerArticleId(null)}
+        onRefineVisualPagesWithAi={handleRefineArticleVisualPagesWithAi}
+        onRefineMarkdownWithAi={handleRefineArticleMarkdownWithAi}
+      />
+
+      {/* New Project Modal */}
+      {newProjectModalOpen && (
+        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleCreateProject(e)}
+            className="bg-white border border-[#E2E8F0] rounded-lg w-full max-w-md p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[#0F172A]">
+                {pick('Novo Projeto de Pesquisa', 'New Research Project')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setNewProjectModalOpen(false)}
+                className="p-1 text-[#64748B] hover:text-[#0F172A]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Modelo do Projeto', 'Project Template')}
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewProjTemplate('general')}
+                    className={`p-3 rounded-md border text-left text-xs space-y-0.5 ${
+                      newProjTemplate === 'general'
+                        ? 'border-[#1D4ED8] bg-[#EFF6FF] text-[#1D4ED8]'
+                        : 'border-[#CBD5E1] bg-white text-[#475569]'
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      {pick('Pesquisa Livre', 'Open Research')}
+                    </p>
+                    <p className="text-[11px] opacity-80">
+                      {pick(
+                        'Visões customizadas e extração de PDFs base',
+                        'Custom synthesis views & base PDF extraction'
+                      )}
+                    </p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewProjTemplate('structured_tetrad')}
+                    className={`p-3 rounded-md border text-left text-xs space-y-0.5 ${
+                      isStructuredTetradTemplate(newProjTemplate)
+                        ? 'border-[#1D4ED8] bg-[#EFF6FF] text-[#1D4ED8]'
+                        : 'border-[#CBD5E1] bg-white text-[#475569]'
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      {pick(
+                        'Síntese Estruturada (Tétrade + Tabela)',
+                        'Structured Synthesis (Tetrad + Table)'
+                      )}
+                    </p>
+                    <p className="text-[11px] opacity-80">
+                      {pick(
+                        'Inicia limpa e adaptável a qualquer tema',
+                        'Starts clean and adapts to any research topic'
+                      )}
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Nome do Projeto', 'Project Name')}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={newProjName}
+                  onChange={(e) => setNewProjName(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: Revisão Sistemática — Agentes LLM em Testes',
+                    'e.g. Systematic Review — LLM Agents in Testing'
+                  )}
+                  className="w-full h-9 px-3 text-sm border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Tema da Pesquisa (usado na coerência científica)', 'Research Topic (used for scientific coherence)')}
+                </label>
+                <input
+                  type="text"
+                  value={newProjTopic}
+                  onChange={(e) => setNewProjTopic(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: GenAI copilots empirical evaluations in software testing',
+                    'e.g. GenAI copilots empirical evaluations in software testing'
+                  )}
+                  className="w-full h-9 px-3 text-xs border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Objetivo Científico (opcional)', 'Scientific Objective (optional)')}
+                </label>
+                <textarea
+                  rows={2}
+                  value={newProjObjective}
+                  onChange={(e) => setNewProjObjective(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: Validar se os artigos reportam ferramenta, metodologia clara e dados empíricos coerentes com as conclusões.',
+                    'e.g. Verify whether papers report tool usage, clear methodology, and empirical data aligned with conclusions.'
+                  )}
+                  className="w-full p-2.5 text-xs border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setNewProjectModalOpen(false)}
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC]"
+              >
+                {pick('Cancelar', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF]"
+              >
+                {pick('Criar Projeto', 'Create Project')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Project Modal (Rename Project & Update Topic / Objective) */}
+      {editProjectModalOpen && (
+        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handleSaveEditedProject(e)}
+            className="bg-white border border-[#E2E8F0] rounded-lg w-full max-w-md p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-[#0F172A]">
+                {pick('Editar Projeto de Pesquisa', 'Edit Research Project')}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEditProjectModalOpen(false)}
+                className="p-1 text-[#64748B] hover:text-[#0F172A]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Nome do Projeto', 'Project Name')}
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editProjName}
+                  onChange={(e) => setEditProjName(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: Revisão Sistemática — Agentes LLM em Testes',
+                    'e.g. Systematic Review — LLM Agents in Testing'
+                  )}
+                  className="w-full h-9 px-3 text-sm border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick(
+                    'Tema da Pesquisa (usado na coerência científica)',
+                    'Research Topic (used for scientific coherence)'
+                  )}
+                </label>
+                <input
+                  type="text"
+                  value={editProjTopic}
+                  onChange={(e) => setEditProjTopic(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: GenAI copilots empirical evaluations in software testing',
+                    'e.g. GenAI copilots empirical evaluations in software testing'
+                  )}
+                  className="w-full h-9 px-3 text-xs border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#334155] mb-1">
+                  {pick('Objetivo Científico (opcional)', 'Scientific Objective (optional)')}
+                </label>
+                <textarea
+                  rows={2}
+                  value={editProjObjective}
+                  onChange={(e) => setEditProjObjective(e.target.value)}
+                  placeholder={pick(
+                    'Ex.: Validar se os artigos reportam ferramenta, metodologia clara e dados empíricos coerentes com as conclusões.',
+                    'e.g. Verify whether papers report tool usage, clear methodology, and empirical data aligned with conclusions.'
+                  )}
+                  className="w-full p-2.5 text-xs border border-[#CBD5E1] rounded-md"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditProjectModalOpen(false)}
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC]"
+              >
+                {pick('Cancelar', 'Cancel')}
+              </button>
+              <button
+                type="submit"
+                className="h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF]"
+              >
+                {pick('Salvar Alterações', 'Save Changes')}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirm Delete Project Modal */}
+      {confirmDeleteProjectOpen && (
+        <div className="fixed inset-0 z-50 bg-[#0F172A]/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-[#E2E8F0] rounded-lg w-full max-w-sm p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-[#0F172A]">
+              {pick('Excluir projeto de pesquisa?', 'Delete research project?')}
+            </h3>
+            <p className="text-xs text-[#475569] leading-relaxed">
+              {pick(
+                `O projeto "${activeProject.name}" (${activeProject.articles.length} artigos) será removido do IndexedDB local. Faça um backup antes se desejar preservá-lo.`,
+                `Project "${activeProject.name}" (${activeProject.articles.length} articles) will be removed from local IndexedDB. Export a backup first if you want to keep it.`
+              )}
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteProjectOpen(false)}
+                className="h-8 px-3 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md"
+              >
+                {pick('Cancelar', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDeleteActiveProject()}
+                className="h-8 px-3.5 text-xs font-medium text-white bg-[#B91C1C] rounded-md hover:bg-[#991B1B]"
+              >
+                {pick('Excluir Projeto', 'Delete Project')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

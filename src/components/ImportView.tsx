@@ -13,12 +13,17 @@ import {
   ChevronUp,
   HelpCircle,
   Link2,
+  Search,
+  Files,
 } from 'lucide-react';
 import type {
   ArticleRecord,
   ColumnFilterOperator,
   ColumnFilterRule,
+  DiscoveredPaper,
+  GeminiModelId,
   IndexedSheetRow,
+  ProjectDiscoverySession,
   SheetColumnMapping,
   SheetTabOption,
   SpreadsheetInfo,
@@ -32,17 +37,45 @@ import {
 } from '../utils/sheetParser';
 import { safeFetchJson } from '../utils/safeFetch';
 import { useI18n } from '../i18n/I18nContext';
+import { DiscoverySearchPanel } from './DiscoverySearchPanel';
+import {
+  BatchPdfImportPanel,
+  type ExtractedPdfUploadResult,
+} from './BatchPdfImportPanel';
 
 interface ImportViewProps {
+  projectId: string;
   existingCount: number;
+  existingArticles?: ArticleRecord[];
+  defaultTopic?: string;
+  initialDiscoverySession?: ProjectDiscoverySession;
+  onPersistDiscoverySession?: (session: ProjectDiscoverySession) => void;
+  onGoToDownloadStep?: () => void;
+  selectedModel?: GeminiModelId;
+  allowModelFallback?: boolean;
+  defaultTab?: 'discovery' | 'public_sheets' | 'csv' | 'batch_pdf';
   onImportArticles: (
     articles: ArticleRecord[],
     sourceLabel: string,
     meta?: { spreadsheetId?: string; selectedSheet?: string }
   ) => void;
+  onAddDiscoveredPapers?: (
+    papers: DiscoveredPaper[],
+    mode: 'append' | 'replace',
+    label: string
+  ) => void;
+  onApplyBatchPdfResults?: (items: ExtractedPdfUploadResult[]) =>
+    | {
+        matchedCount: number;
+        createdCount: number;
+      }
+    | Promise<{
+        matchedCount: number;
+        createdCount: number;
+      }>;
 }
 
-type ImportMode = 'public_sheets' | 'csv';
+type ImportMode = 'discovery' | 'public_sheets' | 'csv' | 'batch_pdf';
 
 const MAPPING_FIELDS: Array<{
   key: keyof SheetColumnMapping;
@@ -65,11 +98,22 @@ const MAPPING_FIELDS: Array<{
 ];
 
 export const ImportView: React.FC<ImportViewProps> = ({
+  projectId,
   existingCount,
+  existingArticles = [],
+  defaultTopic = '',
+  initialDiscoverySession,
+  onPersistDiscoverySession,
+  onGoToDownloadStep,
+  selectedModel = 'gemini-4-hydrogen',
+  allowModelFallback = true,
+  defaultTab = 'discovery',
   onImportArticles,
+  onAddDiscoveredPapers,
+  onApplyBatchPdfResults,
 }) => {
   const { pick } = useI18n();
-  const [mode, setMode] = useState<ImportMode>('public_sheets');
+  const [mode, setMode] = useState<ImportMode>(defaultTab);
   const [sheetInput, setSheetInput] = useState('');
   const [manualTabInput, setManualTabInput] = useState('');
   const [sheetInfo, setSheetInfo] = useState<SpreadsheetInfo | null>(null);
@@ -401,21 +445,36 @@ export const ImportView: React.FC<ImportViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Page Title & 3-Mode Segmented Control */}
+      {/* Page Title & 4-Mode Segmented Control */}
       <div className="flex flex-col gap-3 xl:flex-row xl:items-end justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
-            {pick('Importar Planilha de Artigos', 'Import Article Spreadsheet')}
+            {pick('Descoberta e Importação de Artigos', 'Paper Discovery & Import')}
           </h1>
           <p className="mt-1 text-sm text-[#475569] max-w-2xl">
             {pick(
-              'Cole o link do Google Sheets para listar todas as subplanilhas disponíveis, filtrar por colunas e escolher exatamente o intervalo de linhas que deseja raspar e analisar.',
-              'Paste a Google Sheets link to list all available sub-sheets, filter by columns, and select the exact row range you want to scrape and analyze.'
+              'Busque artigos em 5 agregadores abertos sem bloqueios da ACM/IEEE, conecte planilhas do Google Sheets/CSV ou envie PDFs em lote para extração completa.',
+              'Search papers across 5 open aggregators without ACM/IEEE blocks, connect Google Sheets/CSV spreadsheets, or batch-upload local PDFs for full-section extraction.'
             )}
           </p>
         </div>
 
         <div className="inline-flex items-center gap-1 rounded-lg bg-[#E2E8F0]/70 p-1 self-start overflow-x-auto max-w-full">
+          <button
+            type="button"
+            onClick={() => {
+              setMode('discovery');
+              setError(null);
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              mode === 'discovery'
+                ? 'bg-white text-[#1D4ED8] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            {pick('Busca Aberta (Multi-API)', 'Open Search (Multi-API)')}
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -429,7 +488,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
             }`}
           >
             <Link2 className="w-3.5 h-3.5" />
-            {pick('Link do Google Sheets', 'Google Sheets Link')}
+            {pick('Google Sheets', 'Google Sheets')}
           </button>
           <button
             type="button"
@@ -446,11 +505,53 @@ export const ImportView: React.FC<ImportViewProps> = ({
             <Upload className="w-3.5 h-3.5" />
             {pick('CSV Local', 'Local CSV')}
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('batch_pdf');
+              setError(null);
+            }}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              mode === 'batch_pdf'
+                ? 'bg-white text-[#0F172A] shadow-xs'
+                : 'text-[#475569] hover:text-[#0F172A]'
+            }`}
+          >
+            <Files className="w-3.5 h-3.5" />
+            {pick('PDFs em Lote', 'Batch PDFs')}
+          </button>
         </div>
       </div>
 
-      {/* Step 1: Source Connection Card */}
-      {mode === 'csv' ? (
+      {/* Step 1: Source Connection Card — keep DiscoverySearchPanel mounted via CSS hidden */}
+      <div className={mode === 'discovery' ? '' : 'hidden'}>
+        <DiscoverySearchPanel
+          projectId={projectId}
+          existingArticles={existingArticles}
+          defaultTopic={defaultTopic}
+          initialSession={initialDiscoverySession}
+          onPersistDiscoverySession={onPersistDiscoverySession}
+          onGoToDownloadStep={onGoToDownloadStep}
+          onAddDiscoveredPapers={(papers, addMode, label) => {
+            if (onAddDiscoveredPapers) {
+              onAddDiscoveredPapers(papers, addMode, label);
+            }
+          }}
+        />
+      </div>
+
+      {mode === 'batch_pdf' ? (
+        <BatchPdfImportPanel
+          existingArticles={existingArticles}
+          selectedModel={selectedModel}
+          allowModelFallback={allowModelFallback}
+          onApplyBatchPdfResults={(items) =>
+            onApplyBatchPdfResults
+              ? onApplyBatchPdfResults(items)
+              : { matchedCount: 0, createdCount: 0 }
+          }
+        />
+      ) : mode === 'csv' ? (
         <section className="bg-white border border-[#E2E8F0] rounded-lg p-6">
           <h2 className="text-base font-semibold text-[#0F172A]">
             {pick(
@@ -499,7 +600,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
             </button>
           </div>
         </section>
-      ) : (
+      ) : mode === 'public_sheets' ? (
         <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
           {/* Spreadsheet URL Input */}
           <form onSubmit={handleLoadSpreadsheet} className="p-6 space-y-4">
@@ -712,7 +813,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
             </div>
           )}
         </section>
-      )}
+      ) : null}
 
       {error && (
         <div className="flex items-start gap-3 p-4 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#991B1B]">
@@ -731,7 +832,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
       )}
 
       {/* Step 3 & 4: Row Range + Column Filters + Column Mapping + Live Filtered Preview */}
-      {rawRows.length > 1 && (
+      {(mode === 'public_sheets' || mode === 'csv') && rawRows.length > 1 && (
         <>
           {/* Range & Column Filters Section */}
           <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">

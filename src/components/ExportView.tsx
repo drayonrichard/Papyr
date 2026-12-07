@@ -1,93 +1,132 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Download,
   Copy,
   Check,
   FileSpreadsheet,
   FileText,
-  Upload,
-  ShieldCheck,
-  RefreshCw,
-  AlertCircle,
-  CheckCircle2,
+  Table2,
+  HardDrive,
 } from 'lucide-react';
-import type { ResearchWorkspaceState } from '../types';
+import type { CustomSynthesisView, ResearchProject } from '../types';
 import {
   downloadTextFile,
   generateArticlesCsv,
+  generateCustomViewCsv,
   generateSynthesisMarkdown,
   generateValidationMatrixCsv,
-  generateWorkspaceBackupJson,
-  parseAndValidateWorkspaceBackup,
-  type ParsedBackupResult,
 } from '../utils/exporters';
-import type { LocalProviderStatus } from '../utils/safeFetch';
+import { isStructuredTetradTemplate } from '../utils/projectDb';
 import { useI18n } from '../i18n/I18nContext';
 
 interface ExportViewProps {
-  state: ResearchWorkspaceState;
-  providerStatus: LocalProviderStatus | null;
-  localSessionActive: boolean;
-  isRenewingSession: boolean;
-  onRenewLocalSession: () => Promise<void>;
-  onRestoreWorkspace: (workspace: ResearchWorkspaceState) => void;
+  project: ResearchProject;
+  onOpenBackup: () => void;
 }
 
-export const ExportView: React.FC<ExportViewProps> = ({
-  state,
-  providerStatus,
-  localSessionActive,
-  isRenewingSession,
-  onRenewLocalSession,
-  onRestoreWorkspace,
-}) => {
+export const ExportView: React.FC<ExportViewProps> = ({ project, onOpenBackup }) => {
   const { pick } = useI18n();
   const [copied, setCopied] = useState(false);
-  const [pendingBackup, setPendingBackup] = useState<ParsedBackupResult | null>(null);
-  const [backupFileName, setBackupFileName] = useState('');
-  const [backupError, setBackupError] = useState<string | null>(null);
-  const [backupNotice, setBackupNotice] = useState<string | null>(null);
-  const backupInputRef = useRef<HTMLInputElement>(null);
 
-  const markdownPreview = useMemo(() => generateSynthesisMarkdown(state), [state]);
+  const validatedArticles = useMemo(
+    () =>
+      project.articles.filter(
+        (a) => a.questionValidation?.status === 'completed' || Boolean(a.analysis)
+      ),
+    [project.articles]
+  );
 
-  const analyzedCount = state.articles.filter((a) => a.analysis).length;
-  const verifiedSample = state.articles.filter((a) => a.manuallyVerified).length;
-  const sampledCount = state.articles.filter((a) => a.inSample).length;
-  const tetradModified = state.tetrad.filter(
-    (it) => it.accepted && (it.status === 'new' || it.status === 'updated')
+  const [exportScope, setExportScope] = useState<'validated_only' | 'all'>(() =>
+    validatedArticles.length > 0 && validatedArticles.length < project.articles.length
+      ? 'validated_only'
+      : 'all'
+  );
+
+  const scopedArticles = useMemo(
+    () =>
+      exportScope === 'validated_only' && validatedArticles.length > 0
+        ? validatedArticles
+        : project.articles,
+    [exportScope, validatedArticles, project.articles]
+  );
+
+  const scopedProject = useMemo<ResearchProject>(
+    () => ({
+      ...project,
+      articles: scopedArticles,
+    }),
+    [project, scopedArticles]
+  );
+
+  const markdownPreview = useMemo(() => generateSynthesisMarkdown(scopedProject), [scopedProject]);
+  const isStructured = isStructuredTetradTemplate(project.templateKind);
+
+  const validatedCount = validatedArticles.length;
+  const coherentCount = project.articles.filter(
+    (a) => a.questionValidation?.coherence?.overallStatus === 'coherent'
   ).length;
-  const tableModified = state.augmentationTable.filter(
-    (r) => r.decision === 'accepted' || r.decision === 'edited'
-  ).length;
+  const analyzedCount = project.articles.filter((a) => Boolean(a.analysis)).length;
+  const structuredItemsCount = project.tetrad.length + project.augmentationTable.length;
+  const populatedCustomViews = useMemo(
+    () =>
+      (project.customViews || []).filter(
+        (v) =>
+          (v.kind === 'table' && (v.tableEntries || []).length > 0) ||
+          (v.kind === 'board' && (v.boardEntries || []).length > 0)
+      ),
+    [project.customViews]
+  );
 
-  const validatedQuestionsCount = state.articles.filter(
-    (a) => a.questionValidation?.status === 'completed'
-  ).length;
-
+  const slug =
+    project.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 32) || 'papyr-research';
   const dateSlug = new Date().toISOString().slice(0, 10);
 
   const handleDownloadCsv = () => {
-    const csv = generateArticlesCsv(state.articles);
-    downloadTextFile(csv, `sinteze-sdlc-articles-${dateSlug}.csv`, 'text/csv;charset=utf-8');
-  };
-
-  const handleDownloadValidationCsv = () => {
-    const csv = generateValidationMatrixCsv(
-      state.articles,
-      state.validationQuestions || []
-    );
+    const csv = generateArticlesCsv(scopedArticles);
+    const scopeSuffix =
+      exportScope === 'validated_only' && validatedArticles.length > 0 ? '-validated' : '';
     downloadTextFile(
       csv,
-      `sinteze-sdlc-question-validator-${dateSlug}.csv`,
+      `${slug}-articles${scopeSuffix}-${dateSlug}.csv`,
       'text/csv;charset=utf-8'
     );
   };
 
+  const handleDownloadValidationCsv = () => {
+    const csv = generateValidationMatrixCsv(
+      scopedArticles,
+      project.validationQuestions || [],
+      project.coherenceCriteria || []
+    );
+    const scopeSuffix =
+      exportScope === 'validated_only' && validatedArticles.length > 0 ? '-validated' : '';
+    downloadTextFile(
+      csv,
+      `${slug}-validator-coherence${scopeSuffix}-${dateSlug}.csv`,
+      'text/csv;charset=utf-8'
+    );
+  };
+
+  const handleDownloadCustomViewCsv = (view: CustomSynthesisView) => {
+    const csv = generateCustomViewCsv(view);
+    const viewSlug = view.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 28);
+    downloadTextFile(csv, `${slug}-${viewSlug}-${dateSlug}.csv`, 'text/csv;charset=utf-8');
+  };
+
   const handleDownloadMarkdown = () => {
+    const scopeSuffix =
+      exportScope === 'validated_only' && validatedArticles.length > 0 ? '-validated' : '';
     downloadTextFile(
       markdownPreview,
-      `sinteze-sdlc-report-${dateSlug}.md`,
+      `${slug}-report${scopeSuffix}-${dateSlug}.md`,
       'text/markdown;charset=utf-8'
     );
   };
@@ -102,255 +141,118 @@ export const ExportView: React.FC<ExportViewProps> = ({
     }
   };
 
-  const handleDownloadBackupJson = () => {
-    setBackupError(null);
-    const json = generateWorkspaceBackupJson(state);
-    downloadTextFile(
-      json,
-      `sinteze-sdlc-session-${dateSlug}.json`,
-      'application/json;charset=utf-8'
-    );
-    setBackupNotice(
-      pick(
-        'Backup da sessão exportado em JSON (sem chaves ou credenciais).',
-        'Session backup exported to JSON (no keys or credentials included).'
-      )
-    );
-  };
-
-  const handleSelectBackupFile = async (file?: File) => {
-    if (!file) return;
-    setBackupError(null);
-    setBackupNotice(null);
-    setPendingBackup(null);
-
-    try {
-      const text = await file.text();
-      const parsed = parseAndValidateWorkspaceBackup(text);
-      if (!parsed.ok) {
-        setBackupError(parsed.error);
-        return;
-      }
-      setBackupFileName(file.name);
-      setPendingBackup(parsed);
-    } catch {
-      setBackupError(
-        pick('Não foi possível ler o arquivo JSON selecionado.', 'Could not read the selected JSON file.')
-      );
-    } finally {
-      if (backupInputRef.current) {
-        backupInputRef.current.value = '';
-      }
-    }
-  };
-
-  const handleConfirmRestoreBackup = () => {
-    if (!pendingBackup) return;
-    onRestoreWorkspace(pendingBackup.workspace);
-    setBackupNotice(
-      pick(
-        `Sessão restaurada de ${backupFileName} (${pendingBackup.stats.totalArticles} artigos).`,
-        `Session restored from ${backupFileName} (${pendingBackup.stats.totalArticles} articles).`
-      )
-    );
-    setPendingBackup(null);
-    setBackupFileName('');
-  };
-
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
-          {pick('Exportar Resultados e Sessão Local', 'Export Results & Local Session')}
-        </h1>
-        <p className="mt-1 text-sm text-[#475569] max-w-2xl">
-          {pick(
-            'Baixe as planilhas consolidadas em CSV (protegidas contra injeção de fórmulas), o relatório científico em Markdown ou faça backup e restauração completa da sessão offline em JSON.',
-            'Download consolidated CSV spreadsheets (protected against formula injection), the scientific Markdown report, or back up and restore your complete offline session as JSON.'
-          )}
-        </p>
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
+            {pick('Exportação de Relatórios & Dados', 'Reports & Data Export')}
+          </h1>
+          <p className="mt-1 text-sm text-[#475569] max-w-2xl">
+            {pick(
+              'Exporte planilhas CSV, visões customizadas e o relatório científico completo em inglês acadêmico do projeto ativo.',
+              'Export CSV spreadsheets, custom synthesis views, and the complete academic English report for the active project.'
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
+          <div
+            className="inline-flex items-center p-1 bg-[#F1F5F9] border border-[#E2E8F0] rounded-lg"
+            role="group"
+            aria-label={pick('Escopo dos artigos exportados', 'Exported articles scope')}
+          >
+            <button
+              type="button"
+              onClick={() => setExportScope('validated_only')}
+              disabled={validatedArticles.length === 0}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap disabled:opacity-40 ${
+                exportScope === 'validated_only' && validatedArticles.length > 0
+                  ? 'bg-white text-[#0F172A] shadow-xs'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              {pick('Apenas Validados', 'Validated Only')}{' '}
+              <span className="font-mono tabular-nums text-[#1D4ED8] ml-0.5">
+                ({validatedArticles.length})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setExportScope('all')}
+              className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                exportScope === 'all' || validatedArticles.length === 0
+                  ? 'bg-white text-[#0F172A] shadow-xs'
+                  : 'text-[#475569] hover:text-[#0F172A]'
+              }`}
+            >
+              {pick('Todos os Artigos', 'All Articles')}{' '}
+              <span className="font-mono tabular-nums text-[#64748B] ml-0.5">
+                ({project.articles.length})
+              </span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenBackup}
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] hover:text-[#0F172A] transition-colors whitespace-nowrap"
+          >
+            <HardDrive className="w-3.5 h-3.5 text-[#1D4ED8]" />
+            {pick('Backup & Google Drive', 'Backup & Google Drive')}
+          </button>
+        </div>
       </div>
 
-      {/* Summary Readiness Strip */}
+      {/* Summary Strip */}
       <div className="bg-white border border-[#E2E8F0] rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#E2E8F0]">
         <div className="px-5 py-4">
           <p className="text-xs text-[#475569]">
-            {pick('Artigos Analisados', 'Analyzed Articles')}
+            {pick('Artigos no Escopo Exportado', 'Articles in Export Scope')}
           </p>
           <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#0F172A]">
-            {analyzedCount}
-            <span className="text-sm font-normal text-[#64748B]"> / {state.articles.length}</span>
+            {scopedArticles.length}
+            <span className="text-sm font-normal text-[#64748B]">
+              {' '}
+              / {project.articles.length}
+            </span>
           </p>
         </div>
         <div className="px-5 py-4">
           <p className="text-xs text-[#475569]">
-            {pick('Amostra Verificada', 'Verified Sample')}
-          </p>
-          <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#0F172A]">
-            {verifiedSample}
-            <span className="text-sm font-normal text-[#64748B]"> / {sampledCount}</span>
-          </p>
-        </div>
-        <div className="px-5 py-4">
-          <p className="text-xs text-[#475569]">
-            {pick('Itens Novos/Alterados na Tétrade', 'New/Updated Tetrad Items')}
-          </p>
-          <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#15803D]">
-            {tetradModified}
-          </p>
-        </div>
-        <div className="px-5 py-4">
-          <p className="text-xs text-[#475569]">
-            {pick('Linhas Atualizadas na Tabela', 'Updated Table Rows')}
+            {pick('Validados (Perguntas + Coerência)', 'Validated (Questions + Coherence)')}
           </p>
           <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#1D4ED8]">
-            {tableModified}
+            {validatedCount}
+            <span className="text-sm font-normal text-[#64748B]">
+              {' '}
+              ({coherentCount} {pick('coerentes', 'coherent')})
+            </span>
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-[#475569]">
+            {pick('Visões Customizadas Prontas', 'Populated Custom Views')}
+          </p>
+          <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#15803D]">
+            {populatedCustomViews.length}
+            <span className="text-sm font-normal text-[#64748B]">
+              {' '}
+              / {(project.customViews || []).length}
+            </span>
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-[#475569]">
+            {isStructured
+              ? pick('Itens na Tétrade + Tabela', 'Tetrad + Table Items')
+              : pick('Conclusões Analisadas (IA)', 'Analyzed Conclusions (AI)')}
+          </p>
+          <p className="mt-1 text-xl font-semibold font-mono tabular-nums text-[#0F172A]">
+            {isStructured ? structuredItemsCount : analyzedCount}
           </p>
         </div>
       </div>
-
-      {/* Local Session Backup & AI Provider Boundary */}
-      <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
-        <div className="p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2 text-[#0F172A]">
-              <ShieldCheck className="w-5 h-5 text-[#1D4ED8] shrink-0" />
-              <h2 className="text-base font-semibold">
-                {pick('Sessão Local e Backup Offline (.json)', 'Local Session & Offline Backup (.json)')}
-              </h2>
-            </div>
-            <p className="text-sm text-[#475569] leading-relaxed max-w-2xl">
-              {pick(
-                'Seus dados de pesquisa ficam salvos apenas neste navegador. O backup em JSON inclui artigos, análises, Tétrade, Tabela A1–A10 e perguntas do validador, sem jamais gravar chaves de API ou tokens.',
-                'Your research data stays stored only in this browser. The JSON backup includes articles, analyses, Tetrad, Table A1–A10, and validator questions, never storing API keys or tokens.'
-              )}
-            </p>
-            <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
-              <span className="font-medium text-[#334155]">
-                {pick('Provedor IA (servidor):', 'AI Provider (server):')}
-              </span>
-              <span className={providerStatus?.configured ? 'text-[#15803D] font-medium' : 'text-[#B45309] font-medium'}>
-                {providerStatus
-                  ? providerStatus.configured
-                    ? pick('Gemini configurado via .env', 'Gemini configured via .env')
-                    : pick('Gemini sem chave configurada no servidor', 'Gemini key not configured on server')
-                  : pick('Verificando servidor...', 'Checking server...')}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {localSessionActive
-                  ? pick('Sessão local em memória ativa', 'In-memory local session active')
-                  : pick('Sessão local aguardando renovação', 'Local session awaiting renewal')}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {pick(
-                  'Futuro (#TODO): OpenAI, Anthropic e MCP local',
-                  'Planned (#TODO): OpenAI, Anthropic & local MCP'
-                )}
-              </span>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={handleDownloadBackupJson}
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Download className="w-4 h-4" />
-              {pick('Exportar Backup (.json)', 'Export Backup (.json)')}
-            </button>
-
-            <input
-              ref={backupInputRef}
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              onChange={(e) => handleSelectBackupFile(e.target.files?.[0])}
-            />
-            <button
-              type="button"
-              onClick={() => backupInputRef.current?.click()}
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Upload className="w-4 h-4 text-[#475569]" />
-              {pick('Restaurar Backup (.json)', 'Restore Backup (.json)')}
-            </button>
-
-            <button
-              type="button"
-              onClick={onRenewLocalSession}
-              disabled={isRenewingSession}
-              className="inline-flex items-center gap-1.5 h-10 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] hover:text-[#0F172A] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRenewingSession ? 'animate-spin' : ''}`} />
-              {pick('Renovar Sessão', 'Renew Session')}
-            </button>
-          </div>
-        </div>
-
-        {/* Inline Backup Validation Error */}
-        {backupError && (
-          <div className="px-6 py-3.5 bg-[#FEF2F2] text-xs text-[#991B1B] flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>{backupError}</span>
-          </div>
-        )}
-
-        {/* Inline Backup Notice */}
-        {backupNotice && !pendingBackup && (
-          <div className="px-6 py-3.5 bg-[#F0FDF4] text-xs text-[#166534] flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>{backupNotice}</span>
-          </div>
-        )}
-
-        {/* Explicit Confirmation Bar Before Overwriting Current Session */}
-        {pendingBackup && (
-          <div className="px-6 py-4 bg-[#FFFBEB] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1 text-xs text-[#92400E]">
-              <p className="font-semibold text-[#78350F]">
-                {pick(
-                  `Confirmar restauração de "${backupFileName}"?`,
-                  `Confirm restoring "${backupFileName}"?`
-                )}
-              </p>
-              <p className="font-mono tabular-nums">
-                {pendingBackup.stats.totalArticles} {pick('artigos', 'articles')} ·{' '}
-                {pendingBackup.stats.analyzedArticles} {pick('analisados', 'analyzed')} ·{' '}
-                {pendingBackup.stats.validatedArticles} {pick('validados', 'validated')} ·{' '}
-                {pendingBackup.stats.questionsCount} {pick('perguntas', 'questions')}
-              </p>
-              <p>
-                {pick(
-                  'Esta ação substituirá a sessão atual neste navegador. Exporte um backup antes se quiser manter o estado atual.',
-                  'This will replace your current browser session. Export a backup first if you want to keep the current state.'
-                )}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={handleConfirmRestoreBackup}
-                className="h-9 px-3.5 text-xs font-medium text-white bg-[#B45309] rounded-md hover:bg-[#92400E] transition-colors whitespace-nowrap"
-              >
-                {pick('Confirmar Restauração', 'Confirm Restore')}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingBackup(null);
-                  setBackupFileName('');
-                }}
-                className="h-9 px-3 text-xs font-medium text-[#78350F] bg-white border border-[#FCD34D] rounded-md hover:bg-[#FEF3C7] transition-colors whitespace-nowrap"
-              >
-                {pick('Cancelar', 'Cancel')}
-              </button>
-            </div>
-          </div>
-        )}
-      </section>
 
       {/* Two Export Action Panels */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -359,39 +261,39 @@ export const ExportView: React.FC<ExportViewProps> = ({
             <div className="flex items-center gap-2.5 text-[#0F172A]">
               <FileSpreadsheet className="w-5 h-5 text-[#15803D]" />
               <h2 className="text-base font-semibold">
-                {pick('Planilha Consolidada (CSV em Inglês)', 'Consolidated Spreadsheet (CSV)')}
+                {pick('Planilhas CSV (em Inglês)', 'CSV Spreadsheets (English)')}
               </h2>
             </div>
             <p className="mt-2 text-sm text-[#475569] leading-relaxed">
               {pick(
-                'Contém todas as linhas importadas com origem da raspagem, texto da conclusão, resumo em inglês, pontos principais, fases do SDLC, sinais na Tétrade, impactos na Tabela A1–A10 e status de auditoria.',
-                'Contains all imported rows with scraping source, conclusion text, English summary, key takeaways, SDLC phases, Tetrad signals, Table A1–A10 impacts, and sampling audit status.'
+                'Inclui citações, pontuação composta (0–100), status de coerência científica, todas as seções extraídas (Introduction, Methodology, Results, Conclusion) e a matriz detalhada do Validador.',
+                'Includes citations, composite score (0–100), scientific coherence audit, extracted sections (Introduction, Methodology, Results, Conclusion), and the full Validator matrix.'
               )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              disabled={state.articles.length === 0}
+              disabled={scopedArticles.length === 0}
               onClick={handleDownloadCsv}
               className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <Download className="w-4 h-4" />
               {pick(
-                `Baixar CSV (${state.articles.length} linhas)`,
-                `Download CSV (${state.articles.length} rows)`
+                `CSV Completo (${scopedArticles.length} ${scopedArticles.length === 1 ? 'linha' : 'linhas'})`,
+                `Full CSV (${scopedArticles.length} ${scopedArticles.length === 1 ? 'row' : 'rows'})`
               )}
             </button>
             <button
               type="button"
-              disabled={state.articles.length === 0 || (state.validationQuestions || []).length === 0}
+              disabled={scopedArticles.length === 0}
               onClick={handleDownloadValidationCsv}
               className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap"
             >
               <Download className="w-4 h-4 text-[#15803D]" />
               {pick(
-                `CSV Validador (${validatedQuestionsCount} validados)`,
-                `Validator CSV (${validatedQuestionsCount} validated)`
+                `CSV Validador + Coerência (${scopedArticles.length})`,
+                `Validator + Coherence CSV (${scopedArticles.length})`
               )}
             </button>
           </div>
@@ -407,8 +309,8 @@ export const ExportView: React.FC<ExportViewProps> = ({
             </div>
             <p className="mt-2 text-sm text-[#475569] leading-relaxed">
               {pick(
-                'Documento em inglês pronto para incorporar ao artigo: resumo da amostra, Tétrade atualizada nos 4 quadrantes, explicação das modificações, Tabela A1–A10 em Markdown e apêndice de conclusões.',
-                'English document ready to incorporate into your paper: sample overview, updated 4-quadrant Tetrad, modification explanations, Table A1–A10 in Markdown, and article conclusions appendix.'
+                'Documento estruturado em inglês acadêmico com ranking de pontuação composta, auditoria de coerência, todas as visões sintetizadas e apêndice de evidências por artigo.',
+                'Academic English synthesis report with composite paper rankings, scientific coherence audit, all synthesized views, and per-article evidence appendix.'
               )}
             </p>
           </div>
@@ -423,7 +325,7 @@ export const ExportView: React.FC<ExportViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={handleCopyMarkdown}
+              onClick={() => void handleCopyMarkdown()}
               className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] transition-colors whitespace-nowrap"
             >
               {copied ? (
@@ -441,6 +343,29 @@ export const ExportView: React.FC<ExportViewProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Custom Synthesis Views CSV Exports */}
+      {populatedCustomViews.length > 0 && (
+        <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[#0F172A]">
+            <Table2 className="w-4 h-4 text-[#1D4ED8]" />
+            {pick('Exportar Visões do Estúdio de Síntese (CSV)', 'Export Synthesis Studio Views (CSV)')}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {populatedCustomViews.map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => handleDownloadCustomViewCsv(v)}
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md hover:bg-[#F1F5F9] whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5 text-[#15803D]" />
+                {v.title} (.csv)
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Live Markdown Preview */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">

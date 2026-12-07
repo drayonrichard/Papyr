@@ -1,13 +1,28 @@
-import { GoogleGenAI, Type, type GenerateContentParameters, type GenerateContentResponse } from '@google/genai';
+import {
+  GoogleGenAI,
+  ThinkingLevel,
+  Type,
+  type GenerateContentParameters,
+  type GenerateContentResponse,
+} from '@google/genai';
 import type {
   ArticleAnalysis,
   ArticleClassification,
   ArticleEnglishSnapshot,
   ArticleRecord,
   AugmentationRow,
+  BaseDocumentSpec,
+  CoherenceCriterion,
+  CoherenceDimensionResult,
+  CoherenceEvaluation,
+  CoherenceStatus,
+  CustomSynthesisView,
   DiscussionScope,
   GeminiModelId,
+  MarkdownSourceMode,
   QuestionValidationAnswer,
+  SynthesisBoardEntry,
+  SynthesisTableEntry,
   TetradItem,
   TetradQuadrant,
   ValidationFieldKey,
@@ -15,14 +30,101 @@ import type {
   ValidationVerdict,
 } from '../src/types.ts';
 import { BASELINE_AUGMENTATION_TABLE, BASELINE_TETRAD } from '../src/data/baseline.ts';
+import { extractSectionsFromMarkdown } from './scraper.ts';
+import {
+  createGoogleGenAIClient,
+  generateWithNonGoogleProvider,
+  getActiveProviderConfig,
+  getProviderDisplayName,
+  isGoogleProvider,
+  type ProviderConfig,
+} from './llmProviders.ts';
+
+/** Model identifier reported back to the UI (Gemini id or the configured provider model name). */
+export type ModelUsedLabel = string;
 
 export const VALID_GEMINI_MODELS: readonly GeminiModelId[] = [
+  'gemini-4-neon',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
+  'gemini-4-argon',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest',
 ] as const;
 
 export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-4-hydrogen';
-export const FALLBACK_GEMINI_MODEL: GeminiModelId = 'gemini-3.1-flash-lite';
+export const FALLBACK_GEMINI_MODEL: GeminiModelId = 'gemini-3.5-flash-lite';
+
+export function getAlternateGeminiModel(model: GeminiModelId): GeminiModelId {
+  if (model === 'gemini-3.5-flash-lite' || model === 'gemini-flash-lite-latest') {
+    return 'gemini-4-hydrogen';
+  }
+  return 'gemini-3.5-flash-lite';
+}
+
+function resolveSdkModelId(model: GeminiModelId): string {
+  switch (model) {
+    case 'gemini-3.5-flash-lite':
+    case 'gemini-flash-lite-latest':
+      return 'gemini-3.5-flash-lite';
+    case 'gemini-flash-latest':
+      return 'gemini-4-hydrogen';
+    default:
+      return model;
+  }
+}
+
+function getGeminiModelDisplayName(model: GeminiModelId): string {
+  switch (model) {
+    case 'gemini-4-neon':
+      return 'Gemini 4 Neon';
+    case 'gemini-4-hydrogen':
+      return 'Gemini 4 Hydrogen';
+    case 'gemini-4-argon':
+      return 'Gemini 4 Argon';
+    case 'gemini-3.5-flash-lite':
+      return 'Gemini 3.5 Flash Lite';
+    case 'gemini-flash-latest':
+      return 'Gemini Flash Latest';
+    case 'gemini-flash-lite-latest':
+      return 'Gemini Flash-Lite Latest';
+  }
+}
+
+const MODEL_OVERLOAD_COOLDOWN_MS = 45_000;
+const modelOverloadUntil = new Map<GeminiModelId, number>();
+
+function isModelInOverloadCooldown(model: GeminiModelId): boolean {
+  const until = modelOverloadUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelOverloadUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelOverloaded(model: GeminiModelId): void {
+  modelOverloadUntil.set(model, Date.now() + MODEL_OVERLOAD_COOLDOWN_MS);
+}
+
+function clearModelOverload(model: GeminiModelId): void {
+  modelOverloadUntil.delete(model);
+}
+
+export class GeminiServiceError extends Error {
+  readonly statusCode: number;
+  readonly isTransient: boolean;
+  readonly modelTried: GeminiModelId;
+
+  constructor(message: string, opts: { statusCode: number; isTransient: boolean; modelTried: GeminiModelId }) {
+    super(message);
+    this.name = 'GeminiServiceError';
+    this.statusCode = opts.statusCode;
+    this.isTransient = opts.isTransient;
+    this.modelTried = opts.modelTried;
+  }
+}
 
 export interface GeminiExecutionOptions {
   model?: GeminiModelId;
@@ -30,6 +132,9 @@ export interface GeminiExecutionOptions {
 }
 
 export function normalizeGeminiModel(raw?: unknown): GeminiModelId {
+  if (raw === 'gemini-3.1-flash-lite') {
+    return 'gemini-3.5-flash-lite';
+  }
   if (typeof raw === 'string' && (VALID_GEMINI_MODELS as readonly string[]).includes(raw)) {
     return raw as GeminiModelId;
   }
@@ -43,21 +148,43 @@ class InvalidGeminiJsonError extends Error {
   }
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error(
-      'Chave da API Gemini não encontrada no servidor. Verifique a configuração em Settings > Secrets.'
-    );
+type ModelCaller = (
+  params: Omit<GenerateContentParameters, 'model'>,
+  model: GeminiModelId
+) => Promise<{ text: string | undefined; modelLabel: ModelUsedLabel }>;
+
+/**
+ * Builds a single-call executor bound to the active AI provider.
+ * Gemini / Vertex use the official SDK with the Papyr model ids; other providers
+ * (OpenAI, Anthropic, OpenAI-compatible) receive the same request translated by
+ * llmProviders.ts and always use the model configured on the settings screen.
+ */
+function getModelCaller(cfg: ProviderConfig): ModelCaller {
+  if (isGoogleProvider(cfg.id)) {
+    const ai: GoogleGenAI = createGoogleGenAIClient(cfg);
+    return async (params, model) => {
+      const response: GenerateContentResponse = await ai.models.generateContent({
+        ...params,
+        model: resolveSdkModelId(model),
+      });
+      return { text: response.text, modelLabel: model };
+    };
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  return async (params) => {
+    const { text } = await generateWithNonGoogleProvider(
+      cfg,
+      params as unknown as Record<string, unknown>
+    );
+    return { text, modelLabel: cfg.model };
+  };
+}
+
+function getActiveApiLabel(): string {
+  try {
+    return `API ${getProviderDisplayName(getActiveProviderConfig().id)}`;
+  } catch {
+    return 'API de IA';
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -89,6 +216,19 @@ function getErrorStatusCode(err: unknown): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+function isOverloadOrRateLimitError(err: unknown): boolean {
+  const status = getErrorStatusCode(err);
+  if (status === 429 || status === 503 || status === 504) return true;
+  const msg = getErrorText(err).toLowerCase();
+  return (
+    msg.includes('unavailable') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit')
+  );
+}
+
 function isRetryableGeminiError(err: unknown): boolean {
   if (err instanceof InvalidGeminiJsonError) {
     return true;
@@ -114,25 +254,45 @@ function isRetryableGeminiError(err: unknown): boolean {
   );
 }
 
-export function formatFriendlyGeminiError(err: unknown, modelTried: GeminiModelId): string {
+export function formatFriendlyGeminiError(
+  err: unknown,
+  modelTried: GeminiModelId,
+  modelsTried?: GeminiModelId[]
+): string {
+  const uniqueTried = Array.from(
+    new Set(modelsTried && modelsTried.length > 0 ? modelsTried : [modelTried])
+  );
+  const triedBoth = uniqueTried.length > 1;
+  const triedLabels = uniqueTried.map(getGeminiModelDisplayName).join(' e ');
+  const alternateLabel = getGeminiModelDisplayName(getAlternateGeminiModel(modelTried));
+  const apiLabel = getActiveApiLabel();
+
   if (err instanceof InvalidGeminiJsonError) {
-    return `O modelo ${modelTried} retornou uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" ou alterne o modelo na barra superior.`;
+    return triedBoth
+      ? `Os modelos testados (${triedLabels}) retornaram uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" em instantes.`
+      : `O modelo ${getGeminiModelDisplayName(modelTried)} retornou uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
 
   const status = getErrorStatusCode(err);
   const raw = getErrorText(err).toLowerCase();
 
   if (status === 503 || raw.includes('unavailable') || raw.includes('high demand') || raw.includes('overloaded')) {
-    return `O modelo ${modelTried} está temporariamente sobrecarregado (erro 503 — alta demanda) após múltiplas tentativas. Selecione "Gemini 3.1 Flash Lite" na barra superior ou clique em "Reprocessar Erros" em instantes.`;
+    return triedBoth
+      ? `Os servidores da ${apiLabel} estão temporariamente sobrecarregados (erro 503 — alta demanda) nos modelos testados (${triedLabels}). Aguarde alguns instantes e clique em "Reprocessar Erros".`
+      : `O modelo ${getGeminiModelDisplayName(modelTried)} está temporariamente sobrecarregado (erro 503 — alta demanda) após múltiplas tentativas. Selecione "${alternateLabel}" na barra superior ou clique em "Reprocessar Erros" em instantes.`;
   }
   if (status === 429 || raw.includes('resource_exhausted') || raw.includes('quota') || raw.includes('rate limit')) {
-    return `Limite temporário de requisições da API Gemini atingido (429) no modelo ${modelTried}. Aguarde alguns segundos e clique em "Reprocessar Erros" ou alterne o modelo na barra superior.`;
+    return triedBoth
+      ? `Limite temporário de requisições da ${apiLabel} atingido (429) nos modelos testados (${triedLabels}). Aguarde alguns segundos e clique em "Reprocessar Erros".`
+      : `Limite temporário de requisições da ${apiLabel} atingido (429) no modelo ${getGeminiModelDisplayName(modelTried)}. Aguarde alguns segundos e clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
   if (status === 401 || status === 403 || raw.includes('api_key_invalid') || raw.includes('permission_denied')) {
-    return 'Erro de autenticação ou permissão na API Gemini. Verifique a chave configurada em Settings > Secrets.';
+    return `Erro de autenticação ou permissão na ${apiLabel}. Verifique a credencial em "Backup & Configurações › Provedor de IA" e use "Testar conexão".`;
   }
   if (status === 404 || raw.includes('not_found')) {
-    return `Modelo ${modelTried} indisponível no momento (404). Tente alternar para outro modelo na barra superior.`;
+    return triedBoth
+      ? `Os modelos solicitados (${triedLabels}) estão indisponíveis no momento (404). Tente novamente em instantes.`
+      : `Modelo ${getGeminiModelDisplayName(modelTried)} indisponível no momento (404). Tente alternar para "${alternateLabel}" na barra superior.`;
   }
   if (
     raw.includes('etimedout') ||
@@ -141,10 +301,12 @@ export function formatFriendlyGeminiError(err: unknown, modelTried: GeminiModelI
     raw.includes('fetch failed') ||
     raw.includes('socket hang up')
   ) {
-    return `Tempo limite ou falha de conexão com a API Gemini (${modelTried}). Clique em "Reprocessar Erros" para tentar novamente.`;
+    return `Tempo limite ou falha de conexão com a ${apiLabel} (${triedLabels}). Clique em "Reprocessar Erros" para tentar novamente.`;
   }
   if (raw.includes('json') || raw.includes('syntaxerror') || raw.includes('unexpected token')) {
-    return `O modelo ${modelTried} retornou um formato JSON inválido. Clique em "Reprocessar Erros" ou alterne para outro modelo na barra superior.`;
+    return triedBoth
+      ? `Os modelos testados (${triedLabels}) retornaram um formato JSON inválido. Clique em "Reprocessar Erros" em instantes.`
+      : `O modelo ${getGeminiModelDisplayName(modelTried)} retornou um formato JSON inválido. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
 
   // Only pass through clean, pre-localized human messages that do not contain raw JSON or SDK stack noise
@@ -162,7 +324,68 @@ export function formatFriendlyGeminiError(err: unknown, modelTried: GeminiModelI
     }
   }
 
-  return 'Falha temporária na comunicação com a API Gemini. Clique em "Reprocessar Erros" para tentar novamente.';
+  return `Falha temporária na comunicação com a ${apiLabel}. Clique em "Reprocessar Erros" para tentar novamente.`;
+}
+
+function buildGeminiServiceError(
+  err: unknown,
+  modelTried: GeminiModelId,
+  modelsTried?: GeminiModelId[]
+): GeminiServiceError {
+  const status = getErrorStatusCode(err);
+  const transient = isRetryableGeminiError(err);
+  return new GeminiServiceError(formatFriendlyGeminiError(err, modelTried, modelsTried), {
+    statusCode: status || (transient ? 503 : 500),
+    isTransient: transient,
+    modelTried,
+  });
+}
+
+function buildModelExecutionQueue(
+  primaryModel: GeminiModelId,
+  allowFallback: boolean,
+  providerUsesGeminiModels = true
+): Array<{ model: GeminiModelId; maxAttempts: number; pauseBeforeMs?: number }> {
+  if (!allowFallback || !providerUsesGeminiModels) {
+    return [{ model: primaryModel, maxAttempts: 3 }];
+  }
+
+  const alternateModel = getAlternateGeminiModel(primaryModel);
+  const primaryCooling = isModelInOverloadCooldown(primaryModel);
+  const alternateCooling = isModelInOverloadCooldown(alternateModel);
+
+  // If primary just hit overload cooldown and alternate is healthy, route directly to alternate first
+  if (primaryCooling && !alternateCooling) {
+    return [
+      { model: alternateModel, maxAttempts: 2 },
+      { model: primaryModel, maxAttempts: 1, pauseBeforeMs: 900 },
+    ];
+  }
+
+  return [
+    { model: primaryModel, maxAttempts: 2 },
+    { model: alternateModel, maxAttempts: 2 },
+  ];
+}
+
+function applyModelCompatibleParams(
+  params: Omit<GenerateContentParameters, 'model'>,
+  model: GeminiModelId
+): Omit<GenerateContentParameters, 'model'> {
+  if (
+    model === 'gemini-4-hydrogen' &&
+    params.config?.responseMimeType === 'application/json' &&
+    !params.config.thinkingConfig
+  ) {
+    return {
+      ...params,
+      config: {
+        ...params.config,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
+    };
+  }
+  return params;
 }
 
 /**
@@ -232,96 +455,237 @@ function extractAndParseJsonObject(rawText: string | undefined): Record<string, 
 async function generateContentWithRetry(
   params: Omit<GenerateContentParameters, 'model'>,
   options?: GeminiExecutionOptions
-): Promise<{ response: GenerateContentResponse; modelUsed: GeminiModelId }> {
-  const ai = getGeminiClient();
+): Promise<{ response: { text: string | undefined }; modelUsed: ModelUsedLabel }> {
+  const providerCfg = getActiveProviderConfig();
+  const callModel = getModelCaller(providerCfg);
   const primaryModel = normalizeGeminiModel(options?.model);
   const allowFallback = options?.allowFallback !== false;
-
-  const modelQueue: Array<{ model: GeminiModelId; maxAttempts: number }> = [
-    { model: primaryModel, maxAttempts: 4 },
-  ];
-  if (allowFallback && primaryModel !== FALLBACK_GEMINI_MODEL) {
-    modelQueue.push({ model: FALLBACK_GEMINI_MODEL, maxAttempts: 3 });
-  }
+  const modelQueue = buildModelExecutionQueue(
+    primaryModel,
+    allowFallback,
+    isGoogleProvider(providerCfg.id)
+  );
 
   let lastError: unknown;
   let lastModel: GeminiModelId = primaryModel;
+  const modelsTried: GeminiModelId[] = [];
 
   for (const stage of modelQueue) {
+    if (stage.pauseBeforeMs) {
+      await sleep(stage.pauseBeforeMs);
+    }
     lastModel = stage.model;
+    if (!modelsTried.includes(stage.model)) {
+      modelsTried.push(stage.model);
+    }
+    const effectiveParams = applyModelCompatibleParams(params, stage.model);
+    let stageHitOverload = false;
+
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt++) {
       try {
-        const response = await ai.models.generateContent({
-          ...params,
-          model: stage.model,
-        });
-        return { response, modelUsed: stage.model };
+        const { text, modelLabel } = await callModel(effectiveParams, stage.model);
+        clearModelOverload(stage.model);
+        return { response: { text }, modelUsed: modelLabel };
       } catch (err) {
         lastError = err;
+        if (isOverloadOrRateLimitError(err)) {
+          stageHitOverload = true;
+        }
         const retryable = isRetryableGeminiError(err);
         if (!retryable) {
-          throw new Error(formatFriendlyGeminiError(err, stage.model));
+          throw buildGeminiServiceError(err, stage.model, modelsTried);
         }
         if (attempt < stage.maxAttempts) {
-          const baseDelay = 1800 * Math.pow(2, attempt - 1);
-          const jitter = Math.floor(Math.random() * 600);
+          const baseDelay = 1200 * Math.pow(2, attempt - 1);
+          const jitter = Math.floor(Math.random() * 500);
           await sleep(baseDelay + jitter);
         }
       }
     }
+
+    if (stageHitOverload) {
+      markModelOverloaded(stage.model);
+    }
   }
 
-  throw new Error(formatFriendlyGeminiError(lastError, lastModel));
+  throw buildGeminiServiceError(lastError, lastModel, modelsTried);
 }
 
 async function generateStructuredJsonWithRetry(
   params: Omit<GenerateContentParameters, 'model'>,
   validate: (parsed: Record<string, unknown>) => boolean,
   options?: GeminiExecutionOptions
-): Promise<{ parsed: Record<string, unknown>; modelUsed: GeminiModelId }> {
-  const ai = getGeminiClient();
+): Promise<{ parsed: Record<string, unknown>; modelUsed: ModelUsedLabel }> {
+  const providerCfg = getActiveProviderConfig();
+  const callModel = getModelCaller(providerCfg);
   const primaryModel = normalizeGeminiModel(options?.model);
   const allowFallback = options?.allowFallback !== false;
-
-  const modelQueue: Array<{ model: GeminiModelId; maxAttempts: number }> = [
-    { model: primaryModel, maxAttempts: 4 },
-  ];
-  if (allowFallback && primaryModel !== FALLBACK_GEMINI_MODEL) {
-    modelQueue.push({ model: FALLBACK_GEMINI_MODEL, maxAttempts: 3 });
-  }
+  const modelQueue = buildModelExecutionQueue(
+    primaryModel,
+    allowFallback,
+    isGoogleProvider(providerCfg.id)
+  );
 
   let lastError: unknown;
   let lastModel: GeminiModelId = primaryModel;
+  const modelsTried: GeminiModelId[] = [];
 
   for (const stage of modelQueue) {
+    if (stage.pauseBeforeMs) {
+      await sleep(stage.pauseBeforeMs);
+    }
     lastModel = stage.model;
+    if (!modelsTried.includes(stage.model)) {
+      modelsTried.push(stage.model);
+    }
+    const effectiveParams = applyModelCompatibleParams(params, stage.model);
+    let stageHitOverload = false;
+
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt++) {
       try {
-        const response = await ai.models.generateContent({
-          ...params,
-          model: stage.model,
-        });
-        const parsed = extractAndParseJsonObject(response.text);
+        const { text, modelLabel } = await callModel(effectiveParams, stage.model);
+        const parsed = extractAndParseJsonObject(text);
         if (!parsed || !validate(parsed)) {
           throw new InvalidGeminiJsonError('JSON estruturado incompleto ou inválido retornado pelo modelo.');
         }
-        return { parsed, modelUsed: stage.model };
+        clearModelOverload(stage.model);
+        return { parsed, modelUsed: modelLabel };
       } catch (err) {
         lastError = err;
+        if (isOverloadOrRateLimitError(err)) {
+          stageHitOverload = true;
+        }
         const retryable = isRetryableGeminiError(err);
         if (!retryable) {
-          throw new Error(formatFriendlyGeminiError(err, stage.model));
+          throw buildGeminiServiceError(err, stage.model, modelsTried);
         }
         if (attempt < stage.maxAttempts) {
-          const baseDelay = err instanceof InvalidGeminiJsonError ? 900 * attempt : 1800 * Math.pow(2, attempt - 1);
+          const baseDelay =
+            err instanceof InvalidGeminiJsonError ? 900 * attempt : 1200 * Math.pow(2, attempt - 1);
           const jitter = Math.floor(Math.random() * 500);
           await sleep(baseDelay + jitter);
         }
       }
     }
+
+    if (stageHitOverload) {
+      markModelOverloaded(stage.model);
+    }
   }
 
-  throw new Error(formatFriendlyGeminiError(lastError, lastModel));
+  throw buildGeminiServiceError(lastError, lastModel, modelsTried);
+}
+
+/**
+ * Multimodal PDF -> Markdown (.md) converter reserved strictly for PDFs with unreadable
+ * text layers (corrupted font tables like ACM PUA glyphs, scanned images) or explicit
+ * user opt-in refinement for complex LaTeX formulas and multi-span tables.
+ */
+export async function convertPdfToMarkdownWithGemini(
+  pdfBase64: string,
+  options?: GeminiExecutionOptions
+): Promise<{ markdown: string; modelUsed: ModelUsedLabel }> {
+  const { response, modelUsed } = await generateContentWithRetry(
+    {
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: pdfBase64,
+            },
+          },
+          {
+            text: `Transcribe this complete scientific PDF verbatim into clean, faithful GitHub-Flavored Markdown (.md).
+RULES:
+1. Preserve EVERY section from Title and Abstract through Introduction, Related Work, Methodology, Experiments/Results, Discussion, Limitations, Threats to Validity, and Conclusions. Do NOT summarize, paraphrase, or omit content.
+2. Use proper Markdown heading hierarchy (# for paper title, ## for main sections, ### for subsections).
+3. Reconstruct ALL data tables as valid GitHub-Flavored Markdown tables (| Col 1 | Col 2 |) preserving exact numeric values, headers, and units.
+4. Preserve EVERY mathematical expression, equation, variable, fraction, summation, and calculation using exact LaTeX syntax: inline math with $...$ and display equations with $$...$$.
+5. For EVERY figure, chart, plot, or diagram image, include its exact caption and transcribe visible quantitative values into a compact Markdown table plus a concise factual description prefixed with "> **[Figura]**:".
+6. ZERO LINKS: NEVER output Markdown hyperlinks ([text](url) or <url>). If a URL or DOI appears in the paper, write it as plain text only.
+7. Preserve bullet/numbered lists, code blocks (with fenced backticks), and repair line-break hyphenated words.
+8. Exclude repetitive running page headers, page numbers, and watermark/copyright footers.
+9. Output ONLY the raw Markdown document without wrapping it in an outer code fence.`,
+          },
+        ],
+      },
+    },
+    options
+  );
+
+  let md = (response.text || '').replace(/^\uFEFF/, '').trim();
+  if (/^```(?:markdown|md)\s*\n/i.test(md) && /\n```\s*$/.test(md)) {
+    md = md.replace(/^```(?:markdown|md)\s*\n/i, '').replace(/\n```\s*$/, '').trim();
+  }
+  if (md.length < 40) {
+    throw new Error('O modelo retornou conteúdo Markdown insuficiente ao ler o PDF original.');
+  }
+  return { markdown: md, modelUsed };
+}
+
+/**
+ * High-precision 1-page-per-call multimodal PDF -> raw Markdown converter.
+ * Receives a single-page mini-PDF (1 physical page only) and returns raw Markdown directly
+ * (NO JSON wrapper!) so LaTeX backslashes (\frac, \theta, \beta, \nu, \rho) are NEVER
+ * corrupted by JSON escaping and page alignment is 100% deterministic.
+ */
+export async function convertSinglePdfPageToMarkdownWithGemini(
+  singlePagePdfBase64: string,
+  originalPageNumber: number,
+  pageReasons: string[],
+  options?: GeminiExecutionOptions
+): Promise<{
+  markdown: string;
+  modelUsed: ModelUsedLabel;
+}> {
+  const detectedSummary =
+    pageReasons.length > 0 ? pageReasons.join(', ') : 'formulas, tables, figures';
+
+  const prompt = `You are a precision scientific document transcriber converting THIS SINGLE PAGE (page ${originalPageNumber} of a research paper; detected elements: ${detectedSummary}) into clean GitHub-Flavored Markdown (.md).
+
+CRITICAL TRANSCRIPTION RULES:
+1. MATHEMATICAL FORMULAS & CALCULATIONS (HIGHEST PRIORITY): Transcribe EVERY SINGLE mathematical formula, equation, derivation, inline symbol, variable, subscript, superscript, fraction, integral, summation, matrix, and statistical expression using exact LaTeX:
+   - Inline math: $...$ (e.g., $\\alpha$, $f(x) = \\sum_{i=1}^{n} w_i x_i$)
+   - Display/numbered equations: $$...$$ on their own lines, preserving equation numbers like \\tag{1} or (1)
+   - NEVER flatten formulas into broken Unicode or omit symbols.
+2. FIGURES, CHARTS, DIAGRAMS & IMAGES: For EVERY figure, plot, architecture diagram, flowchart, or embedded image on this page:
+   - Preserve the exact figure caption (e.g., **Figure 2: ...**).
+   - If the figure/chart contains readable numbers, axis ticks, percentages, or comparisons, transcribe those values into a clean GitHub-Flavored Markdown table.
+   - Add a concise, objective visual transcription block starting with "> **[Figura]**:" describing the visual structure, components, flow, axes, and key trends so zero visual information is lost.
+3. TABLES: Reconstruct ALL tables as valid GitHub-Flavored Markdown tables (| Col 1 | Col 2 |) preserving exact numeric values, decimals, percentages, standard deviations, headers, and units.
+4. VERBATIM PROSE & HEADINGS: Preserve ALL body paragraphs, headings (## / ###), and lists on this page faithfully without summarizing or skipping text. Repair line-break hyphenated words and corrupted font glyphs.
+5. ZERO LINKS: NEVER output Markdown hyperlinks ([text](url) or <url>). If a URL or DOI is visibly printed on this page, write it strictly as plain unlinked text.
+6. Exclude repetitive running page headers/footers and standalone page numbers.
+7. Output ONLY the raw Markdown for this single page — do NOT wrap the response in JSON or outer \`\`\`markdown fences.`;
+
+  const { response, modelUsed } = await generateContentWithRetry(
+    {
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: singlePagePdfBase64,
+            },
+          },
+          { text: prompt },
+        ],
+      },
+    },
+    options
+  );
+
+  let md = (response.text || '').replace(/^\uFEFF/, '').trim();
+  if (/^```(?:markdown|md)\s*\n/i.test(md) && /\n```\s*$/.test(md)) {
+    md = md.replace(/^```(?:markdown|md)\s*\n/i, '').replace(/\n```\s*$/, '').trim();
+  }
+  if (md.length < 10) {
+    throw new Error(
+      `O modelo retornou transcrição vazia para a página ${originalPageNumber} do PDF.`
+    );
+  }
+  return { markdown: md, modelUsed };
 }
 
 function formatBaselineTetradForPrompt(items: TetradItem[]): string {
@@ -389,6 +753,155 @@ export async function extractConclusionFromPdfWithGemini(
   return (response.text || '').trim();
 }
 
+export interface MissingSectionsAiInput {
+  prunedMarkdownBody: string;
+  detectedHeadings: string[];
+  needIntroduction: boolean;
+  needMethodology: boolean;
+  needResults: boolean;
+  needConclusion: boolean;
+}
+
+export interface MissingSectionsAiResult {
+  introductionText: string;
+  methodologyText: string;
+  resultsText: string;
+  conclusionText: string;
+  hasExplicitConclusion: boolean;
+  modelUsed: ModelUsedLabel;
+}
+
+/**
+ * Selective AI fallback invoked ONLY when the deterministic structural .md parser
+ * fails to locate one or more scientific sections (e.g. non-standard section naming).
+ * Receives the Markdown body already pruned before References and Appendices.
+ */
+export async function extractMissingSectionsFromMarkdownWithGemini(
+  input: MissingSectionsAiInput,
+  options?: GeminiExecutionOptions
+): Promise<MissingSectionsAiResult> {
+  const body = input.prunedMarkdownBody.trim();
+  if (body.length < 120) {
+    return {
+      introductionText: '',
+      methodologyText: '',
+      resultsText: '',
+      conclusionText: '',
+      hasExplicitConclusion: false,
+      modelUsed: normalizeGeminiModel(options?.model),
+    };
+  }
+
+  // Build a focused window of the pre-References/pre-Appendix Markdown body
+  let excerpt = body;
+  if (body.length > 28000) {
+    const headPart = body.slice(0, 12000);
+    const tailPart = body.slice(Math.max(12000, body.length - 16000));
+    excerpt = `${headPart}\n\n[... TRECHO INTERMEDIÁRIO OMITIDO ...]\n\n${tailPart}`;
+  }
+
+  const requestedList = [
+    input.needIntroduction ? 'Introduction' : null,
+    input.needMethodology ? 'Methodology' : null,
+    input.needResults ? 'Results / Discussion' : null,
+    input.needConclusion ? 'Conclusion' : null,
+  ]
+    .filter(Boolean)
+    .join(', ');
+
+  const prompt = `You are a scientific document structure parser. The deterministic Markdown heading parser could not find the following section(s) under standard headings: ${requestedList}.
+
+=== DETECTED HEADINGS IN THE .MD FILE ===
+${input.detectedHeadings.length > 0 ? input.detectedHeadings.slice(0, 60).join('\n') : '(No standard Markdown headings detected)'}
+
+=== MAIN PAPER BODY (.MD, ALREADY PRUNED BEFORE REFERENCES & APPENDICES) ===
+${excerpt}
+
+STRICT EXTRACTION RULES:
+1. Extract ONLY the requested missing section(s) (${requestedList}) verbatim from the Markdown text above. For any section NOT requested, return "" (empty string).
+2. NEVER extract text from Appendices, prompt templates (e.g., "{ TITLE }", "{ ABSTRACT }", "Prompts for GenAI Robots", "<Role>", "<Task>"), References, or Bibliographies.
+3. For "conclusionText": ONLY extract it if the paper genuinely contains an explicit Conclusion / Concluding Remarks / Summary & Future Work section. If the paper does NOT have an explicit Conclusion section (for example, if it ends with a table, an appendix, or a mid-body section), you MUST return "" (empty string) for "conclusionText" and set "hasExplicitConclusion" to false. Never guess or slice random trailing paragraphs as a fake conclusion.`;
+
+  const { parsed: rawParsed, modelUsed } = await generateStructuredJsonWithRetry(
+    {
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You extract verbatim scientific sections from Markdown (.md) papers. Never fabricate text and never copy appendices, prompt templates, or bibliography entries into Conclusion.',
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            introductionText: {
+              type: Type.STRING,
+              description:
+                'Verbatim Introduction section if requested and present in the main body; otherwise empty string "".',
+            },
+            methodologyText: {
+              type: Type.STRING,
+              description:
+                'Verbatim Methodology / Study Design / Approach section if requested and present in the main body; otherwise empty string "".',
+            },
+            resultsText: {
+              type: Type.STRING,
+              description:
+                'Verbatim Results / Findings / Evaluation / Discussion section if requested and present in the main body; otherwise empty string "".',
+            },
+            conclusionText: {
+              type: Type.STRING,
+              description:
+                'Verbatim Conclusion / Concluding Remarks section if requested and explicitly present in the main body; MUST be empty string "" if the paper has no explicit Conclusion section.',
+            },
+            hasExplicitConclusion: {
+              type: Type.BOOLEAN,
+              description:
+                'True ONLY if a genuine Conclusion / Concluding Remarks section was found in the main paper body.',
+            },
+          },
+          required: [
+            'introductionText',
+            'methodologyText',
+            'resultsText',
+            'conclusionText',
+            'hasExplicitConclusion',
+          ],
+        },
+      },
+    },
+    (obj) => typeof obj === 'object' && obj !== null && 'hasExplicitConclusion' in obj,
+    options
+  );
+
+  const parsed = rawParsed as {
+    introductionText?: string;
+    methodologyText?: string;
+    resultsText?: string;
+    conclusionText?: string;
+    hasExplicitConclusion?: boolean;
+  };
+
+  const rawConclusion = input.needConclusion ? String(parsed.conclusionText || '').trim() : '';
+  // Guard against any prompt-template leakage even from AI fallback
+  const isPromptTemplateLeak =
+    /\{\s*(?:TITLE|ABSTRACT|KEYWORDS)\s*\}/i.test(rawConclusion) ||
+    /Prompts\s+for\s+GenAI\s+Robots/i.test(rawConclusion);
+
+  const validConclusion =
+    !isPromptTemplateLeak && parsed.hasExplicitConclusion && rawConclusion.length >= 80
+      ? rawConclusion
+      : '';
+
+  return {
+    introductionText: input.needIntroduction ? String(parsed.introductionText || '').trim() : '',
+    methodologyText: input.needMethodology ? String(parsed.methodologyText || '').trim() : '',
+    resultsText: input.needResults ? String(parsed.resultsText || '').trim() : '',
+    conclusionText: validConclusion,
+    hasExplicitConclusion: Boolean(validConclusion),
+    modelUsed,
+  };
+}
+
+
 /**
  * STAGE 1 (Isolated English Analytical Call):
  * Analyzes and screens the scientific paper strictly in academic English to eliminate
@@ -417,7 +930,7 @@ Keywords: ${article.keywords || 'Not provided'}
 Abstract (context): ${article.abstract || 'Not provided'}
 
 === EXTRACTED CONCLUSION TEXT ===
-${article.conclusionText.slice(0, 8500)}
+${article.conclusionText.slice(0, 45000)}
 
 ${SCREENING_PROTOCOL_PROMPT}
 
@@ -699,54 +1212,129 @@ export interface SynthesisResponse {
     changeRationale: string;
     supportingArticleIds: string[];
   }>;
-  modelUsed?: GeminiModelId;
+  modelUsed?: ModelUsedLabel;
+}
+
+export interface StructuredSynthesisContext {
+  projectName?: string;
+  researchTopic?: string;
+  researchObjective?: string;
+  existingTetrad?: TetradItem[];
+  existingTable?: AugmentationRow[];
 }
 
 export async function synthesizeTetradAndTable(
   analyzedArticles: ArticleRecord[],
-  options?: GeminiExecutionOptions
+  options?: GeminiExecutionOptions & StructuredSynthesisContext
 ): Promise<SynthesisResponse> {
+  const existingTetrad = Array.isArray(options?.existingTetrad) ? options.existingTetrad : [];
+  const existingTable = Array.isArray(options?.existingTable) ? options.existingTable : [];
+  const isCleanSlate = existingTetrad.length === 0 && existingTable.length === 0;
+
+  const topicLabel =
+    options?.researchTopic?.trim() ||
+    options?.projectName?.trim() ||
+    'the research domain represented by the provided articles';
+  const objectiveLabel =
+    options?.researchObjective?.trim() ||
+    'Synthesize empirical findings, recurring effects, methodological trade-offs, challenges, and research opportunities across the literature.';
+
   const compactEvidence = analyzedArticles
-    .filter((a) => a.analysis)
+    .filter(
+      (a) =>
+        Boolean(a.analysis) ||
+        a.questionValidation?.status === 'completed' ||
+        (a.conclusionText || '').trim().length >= 60 ||
+        (a.abstract || '').trim().length >= 60
+    )
     .map((a) => ({
       id: a.id,
       title: a.title,
       year: a.year,
-      classification: a.analysis!.classification
+      venue: a.venue,
+      citations: typeof a.citationCount === 'number' ? a.citationCount : undefined,
+      compositeScore: a.scoreBreakdown?.totalScore,
+      coherence: a.questionValidation?.coherence
         ? {
-            q1Pass: a.analysis!.classification.q1Pass,
-            q2Pass: a.analysis!.classification.q2Pass,
-            discussionScope: a.analysis!.classification.discussionScope,
+            overallStatus: a.questionValidation.coherence.overallStatus,
+            overallSummary: a.questionValidation.coherence.overallSummary,
+            coherenceGaps: a.questionValidation.coherence.coherenceGaps,
           }
         : undefined,
-      summary: a.analysis!.originalEnglish?.summary || a.analysis!.summary,
-      keyPoints: a.analysis!.originalEnglish?.keyPoints || a.analysis!.keyPoints,
-      tetradSignals: a.analysis!.originalEnglish?.tetradSignals || a.analysis!.tetradSignals,
-      tableSignals: a.analysis!.originalEnglish?.tableSignals || a.analysis!.tableSignals,
+      validatedAnswers: (a.questionValidation?.answers || []).slice(0, 8).map((ans) => ({
+        code: ans.questionCode,
+        verdict: ans.verdict,
+        justification: ans.justification,
+      })),
+      classification: a.analysis?.classification
+        ? {
+            q1Pass: a.analysis.classification.q1Pass,
+            q2Pass: a.analysis.classification.q2Pass,
+            discussionScope: a.analysis.classification.discussionScope,
+          }
+        : undefined,
+      summary: a.analysis?.originalEnglish?.summary || a.analysis?.summary || undefined,
+      keyPoints: a.analysis?.originalEnglish?.keyPoints || a.analysis?.keyPoints || undefined,
+      tetradSignals:
+        a.analysis?.originalEnglish?.tetradSignals || a.analysis?.tetradSignals || undefined,
+      tableSignals:
+        a.analysis?.originalEnglish?.tableSignals || a.analysis?.tableSignals || undefined,
+      methodologyExcerpt: a.methodologyText ? a.methodologyText.slice(0, 650) : undefined,
+      resultsExcerpt: a.resultsText ? a.resultsText.slice(0, 650) : undefined,
+      conclusionOrAbstract: (a.conclusionText || a.abstract || '').slice(0, 850),
     }));
 
-  const prompt = `You are a senior Software Engineering researcher consolidating the findings of a systematic literature review update on "GenAI Copilots in SDLC" (grounded in Amalfitano et al., ACM TOSEM, Table 8 and Table 9).
+  const prompt = isCleanSlate
+    ? `You are a senior academic researcher performing a domain-agnostic structured literature synthesis using McLuhan's Tetrad and a Synthesized Points Table.
+
+=== RESEARCH CONTEXT ===
+Research Topic: ${topicLabel}
+Research Objective: ${objectiveLabel}
 
 WRITE ALL TEXT FIELDS STRICTLY IN CLEAR, RIGOROUS ACADEMIC ENGLISH.
 
-EXACT OBJECTIVES:
-1. **Update McLuhan's Tetrad**: Compare the conclusions of the new papers against the baseline Tetrad (prioritize evidence from articles that passed Q1 and Q2).
-   - For baseline items supported by new articles, mark "reinforced" (if the concept remains unchanged with additional evidence) or "updated" (if its scope/label expanded).
-   - If a genuinely new effect emerges in the Tetrad, add it to "newTetradItems" and CLEARLY EXPLAIN in concise academic English what changed and why.
+EXACT OBJECTIVES (CLEAN-SLATE INITIAL SYNTHESIS):
+1. **Build McLuhan's Tetrad from Scratch**: Leave "existingTetradUpdates" as an empty array []. Populate "newTetradItems" with 3 to 5 crisp, evidence-grounded items for EACH of the four quadrants ("enhances", "reverses", "retrieves", "obsolesces") tailored strictly to the research topic and the provided papers.
+   - For "enhances", assign meaningful domain-relevant "category" groupings (2 to 4 categories matching this research domain).
+   - Provide a concise academic English "changeExplanation" grounding each item in the papers, and list ONLY valid article IDs from the provided dataset under "supportingArticleIds".
+2. **Build the Synthesized Points Table from Scratch**: Leave "tableUpdates" as an empty array []. Populate "newTableRows" with 5 to 10 core synthesized dimensions numbered "P1", "P2", "P3", ... representing the key recurring themes, mechanisms, or forms evidenced by the papers.
+   - For each row, provide:
+     - "code": "P1", "P2", ...
+     - "form": concise academic dimension title
+     - "tetradSource": which McLuhan Tetrad quadrant(s) and concept(s) originate this dimension
+     - "proposedChallenge": concise academic English synthesis of the main challenges, limitations, or methodological tensions
+     - "proposedOpportunity": concise academic English synthesis of the main opportunities, validated benefits, or future research directions
+     - "changeRationale": brief academic English explanation linking the evidence and coherence findings
+     - "supportingArticleIds": ONLY valid article IDs from the provided list.
+
+=== RESEARCH ARTICLES (${compactEvidence.length}) ===
+${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`
+    : `You are a senior academic researcher consolidating new literature findings into an existing McLuhan's Tetrad and Synthesized Points Table.
+
+=== RESEARCH CONTEXT ===
+Research Topic: ${topicLabel}
+Research Objective: ${objectiveLabel}
+
+WRITE ALL TEXT FIELDS STRICTLY IN CLEAR, RIGOROUS ACADEMIC ENGLISH.
+
+EXACT OBJECTIVES (INCREMENTAL UPDATE):
+1. **Update McLuhan's Tetrad**: Compare the provided papers against the existing Tetrad items below.
+   - For existing items supported by the papers, add an entry to "existingTetradUpdates" using the EXACT existing item ID, marking "reinforced" (concept confirmed with additional evidence) or "updated" (scope/label refined).
+   - If a genuinely new effect emerges that is absent from the existing Tetrad, add it to "newTetradItems" with a concise academic English "changeExplanation".
    - Use ONLY article IDs present in the provided list under "supportingArticleIds".
-2. **Update Table 8 (A1–A10) respecting Table 9's Tetrad mapping**: Evaluate each row from A1 to A10 while preserving alignment with its origin in McLuhan's Tetrad (Table 9).
-   - Crucial rule: Only revise Challenge/Opportunity texts when new evidence genuinely warrants an update; rows may remain unchanged.
-   - If new articles do NOT justify altering the Challenge/Opportunity wording of a row, set "hasChanges": false, preserve the EXACT original wording in "proposedChallenge" and "proposedOpportunity", and explain in "changeRationale" (in clear academic English) why the original text was kept (noting any reinforcing articles).
-   - If solid evidence warrants updating the text, set "hasChanges": true, propose concise updated academic English text matching the style of the baseline table, and explain in "changeRationale" (in clear academic English) exactly what changed, how it connects to the Tetrad (Table 9), and which articles support it.
-   - Only add entries to "newTableRows" (A11, A12...) if a clearly distinct, recurring new form of GenAI augmentation appears across conclusions, specifying its originating Tetrad quadrant/item in "tetradSource".
+2. **Update the Synthesized Points Table**: Evaluate each existing table row below while preserving alignment with McLuhan's Tetrad.
+   - Only revise Challenge/Opportunity texts when new evidence genuinely warrants an update; rows may remain unchanged.
+   - If papers do NOT justify altering a row's Challenge/Opportunity wording, set "hasChanges": false, preserve the EXACT existing wording in "proposedChallenge" and "proposedOpportunity", and explain in "changeRationale" why it was kept.
+   - If solid evidence warrants updating the text, set "hasChanges": true, propose concise updated academic English text, and explain in "changeRationale" what changed and which articles support it.
+   - Add entries to "newTableRows" (continuing the existing numbering sequence, e.g., next P# or A#) ONLY if a clearly distinct, recurring new dimension appears across the articles, specifying its originating Tetrad quadrant/item in "tetradSource".
 
-=== BASELINE TETRAD (with mandatory IDs) ===
-${formatBaselineTetradForPrompt(BASELINE_TETRAD)}
+=== EXISTING TETRAD ITEMS (${existingTetrad.length}) ===
+${existingTetrad.length > 0 ? formatBaselineTetradForPrompt(existingTetrad) : '(Empty — create initial items in newTetradItems)'}
 
-=== BASELINE TABLE A1–A10 (TABLE 8 + TABLE 9 TETRAD SOURCE) ===
-${formatBaselineTableForPrompt(BASELINE_AUGMENTATION_TABLE)}
+=== EXISTING SYNTHESIZED TABLE ROWS (${existingTable.length}) ===
+${existingTable.length > 0 ? formatBaselineTableForPrompt(existingTable) : '(Empty — create initial rows P1..Pn in newTableRows)'}
 
-=== ANALYZED ARTICLES (${compactEvidence.length}) ===
+=== RESEARCH ARTICLES (${compactEvidence.length}) ===
 ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
 
   const { parsed, modelUsed } = await generateStructuredJsonWithRetry(
@@ -754,7 +1342,7 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
       contents: prompt,
       config: {
         systemInstruction:
-          'You are a senior Software Engineering researcher consolidating systematic review evidence into McLuhan\'s Tetrad and Tables 8 and 9 of Amalfitano et al. (ACM TOSEM). Write every explanation, rationale, summary, and proposed update strictly in clear academic English, returning strictly valid JSON matching the schema.',
+          'You are a senior academic researcher performing rigorous, domain-agnostic systematic literature synthesis using McLuhan\'s Tetrad and a Synthesized Points Table. Write every summary, label, rationale, challenge, and opportunity strictly in clear academic English, returning strictly valid JSON matching the schema.',
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -762,14 +1350,14 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
             tetradChangeSummary: {
               type: Type.STRING,
               description:
-                'Clear academic English synthesis explaining all modifications or newly emerged effects in the Tetrad.',
+                'Clear academic English synthesis explaining the Tetrad structure, key themes, or modifications.',
             },
             existingTetradUpdates: {
               type: Type.ARRAY,
               items: {
                 type: Type.OBJECT,
                 properties: {
-                  id: { type: Type.STRING, description: 'Exact baseline Tetrad ID (e.g. tet-enh-1)' },
+                  id: { type: Type.STRING, description: 'Exact existing Tetrad item ID' },
                   status: { type: Type.STRING, description: 'reinforced or updated' },
                   updatedLabel: {
                     type: Type.STRING,
@@ -795,15 +1383,15 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
                   },
                   category: {
                     type: Type.STRING,
-                    description: 'Category (e.g. Requirements, Agentic Workflows, Testing & Quality Assurance)',
+                    description: 'Domain-appropriate category (especially for enhances)',
                   },
                   label: {
                     type: Type.STRING,
-                    description: 'Concise English label matching the style of the original Tetrad',
+                    description: 'Concise academic English label for this Tetrad item',
                   },
                   changeExplanation: {
                     type: Type.STRING,
-                    description: 'Clear academic English explanation of what is new and why it updates the Tetrad.',
+                    description: 'Clear academic English explanation grounding this item in the evidence.',
                   },
                   supportingArticleIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                 },
@@ -812,14 +1400,14 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
             },
             tableChangeSummary: {
               type: Type.STRING,
-              description: 'Academic English summary of updates (or retention) across Table A1–A10.',
+              description: 'Academic English summary of the synthesized table points or updates.',
             },
             tableUpdates: {
               type: Type.ARRAY,
               items: {
                 type: Type.OBJECT,
                 properties: {
-                  code: { type: Type.STRING, description: 'A1 through A10' },
+                  code: { type: Type.STRING, description: 'Existing row code (e.g. P1 or A1)' },
                   hasChanges: { type: Type.BOOLEAN },
                   proposedChallenge: { type: Type.STRING },
                   proposedOpportunity: { type: Type.STRING },
@@ -841,11 +1429,11 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
               items: {
                 type: Type.OBJECT,
                 properties: {
-                  code: { type: Type.STRING, description: 'e.g. A11' },
-                  form: { type: Type.STRING },
+                  code: { type: Type.STRING, description: 'e.g. P1, P2, or next sequential code' },
+                  form: { type: Type.STRING, description: 'Concise dimension / synthesized point title' },
                   tetradSource: {
                     type: Type.STRING,
-                    description: 'McLuhan Tetrad quadrant and item originating this new row (Table 9 style).',
+                    description: 'McLuhan Tetrad quadrant and concept originating this point.',
                   },
                   proposedChallenge: { type: Type.STRING },
                   proposedOpportunity: { type: Type.STRING },
@@ -876,6 +1464,8 @@ ${JSON.stringify(compactEvidence, null, 2).slice(0, 65000)}`;
     },
     (obj) =>
       (typeof obj.tetradChangeSummary === 'string' && obj.tetradChangeSummary.trim().length > 0) ||
+      (Array.isArray(obj.newTetradItems) && obj.newTetradItems.length > 0) ||
+      (Array.isArray(obj.newTableRows) && obj.newTableRows.length > 0) ||
       (Array.isArray(obj.tableUpdates) && obj.tableUpdates.length > 0),
     options
   );
@@ -903,18 +1493,22 @@ const ALL_VALIDATION_FIELDS: ValidationFieldKey[] = [
   'title',
   'abstract',
   'keywords',
+  'introduction',
+  'methodology',
+  'results',
   'resume',
   'conclusion',
-  'methodology',
 ];
 
 const VALIDATION_FIELD_PROMPT_LABELS: Record<ValidationFieldKey, string> = {
   title: 'Title',
   abstract: 'Abstract',
   keywords: 'Keywords',
+  introduction: 'Introduction / Objectives',
+  methodology: 'Methodology',
+  results: 'Results & Empirical Data',
   resume: 'Resume / Overview',
   conclusion: 'Conclusion',
-  methodology: 'Methodology',
 };
 
 export interface ValidateArticleQuestionsInput {
@@ -922,9 +1516,11 @@ export interface ValidateArticleQuestionsInput {
     title?: string;
     abstract?: string;
     keywords?: string;
+    introductionText?: string;
+    methodologyText?: string;
+    resultsText?: string;
     resumeText?: string;
     conclusionText?: string;
-    methodologyText?: string;
   };
   questions: ValidationQuestion[];
   defaultFields: ValidationFieldKey[];
@@ -936,11 +1532,11 @@ export async function validateArticleQuestions(
 ): Promise<{
   answers: QuestionValidationAnswer[];
   fieldsEvaluated: ValidationFieldKey[];
-  modelUsed: GeminiModelId;
+  modelUsed: ModelUsedLabel;
 }> {
   const activeQuestions = input.questions.filter((q) => q.enabled && q.text.trim().length > 0);
   if (activeQuestions.length === 0) {
-    throw new Error('Ative ou cadastre pelo menos uma pergunta antes de validar.');
+    throw new Error('Enable or add at least one validation question before running.');
   }
 
   const normalizeFields = (raw?: ValidationFieldKey[]): ValidationFieldKey[] => {
@@ -957,12 +1553,14 @@ export async function validateArticleQuestions(
   const defaultFields = normalizeFields(input.defaultFields);
 
   const sectionContent: Record<ValidationFieldKey, string> = {
-    title: String(input.article.title || '').trim().slice(0, 1000),
-    abstract: String(input.article.abstract || '').trim().slice(0, 5000),
-    keywords: String(input.article.keywords || '').trim().slice(0, 1500),
-    resume: String(input.article.resumeText || '').trim().slice(0, 5000),
-    conclusion: String(input.article.conclusionText || '').trim().slice(0, 7500),
-    methodology: String(input.article.methodologyText || '').trim().slice(0, 7500),
+    title: String(input.article.title || '').trim().slice(0, 2000),
+    abstract: String(input.article.abstract || '').trim().slice(0, 15000),
+    keywords: String(input.article.keywords || '').trim().slice(0, 2500),
+    introduction: String(input.article.introductionText || '').trim().slice(0, 45000),
+    methodology: String(input.article.methodologyText || '').trim().slice(0, 45000),
+    results: String(input.article.resultsText || '').trim().slice(0, 45000),
+    resume: String(input.article.resumeText || '').trim().slice(0, 25000),
+    conclusion: String(input.article.conclusionText || '').trim().slice(0, 45000),
   };
 
   const effectiveFieldsByQuestion = new Map<string, ValidationFieldKey[]>();
@@ -1160,3 +1758,809 @@ Return a JSON object containing an "answers" array with one item per question ID
     modelUsed,
   };
 }
+
+// ============================================================================
+// Unified Validator: Custom Research Questions + Full-Article Scientific Coherence
+// ============================================================================
+export interface ValidateArticleUnifiedInput {
+  projectContext: {
+    name?: string;
+    researchTopic?: string;
+    researchObjective?: string;
+  };
+  article: {
+    title?: string;
+    abstract?: string;
+    keywords?: string;
+    introductionText?: string;
+    methodologyText?: string;
+    resultsText?: string;
+    resumeText?: string;
+    conclusionText?: string;
+    fullMarkdown?: string;
+    markdownSource?: MarkdownSourceMode;
+  };
+  questions: ValidationQuestion[];
+  coherenceCriteria: CoherenceCriterion[];
+  defaultFields: ValidationFieldKey[];
+}
+
+const MAX_FULL_MARKDOWN_VALIDATION_CHARS = 180_000;
+
+export async function validateArticleUnified(
+  input: ValidateArticleUnifiedInput,
+  options?: GeminiExecutionOptions
+): Promise<{
+  answers: QuestionValidationAnswer[];
+  coherence?: CoherenceEvaluation;
+  fieldsEvaluated: ValidationFieldKey[];
+  modelUsed: ModelUsedLabel;
+}> {
+  const activeQuestions = (input.questions || []).filter(
+    (q) => q.enabled && q.text.trim().length > 0
+  );
+  const activeCriteria = (input.coherenceCriteria || []).filter(
+    (c) => c.enabled && c.label.trim().length > 0
+  );
+
+  if (activeQuestions.length === 0 && activeCriteria.length === 0) {
+    throw new Error('Enable at least one validation question or coherence criterion before running.');
+  }
+
+  const normalizeFields = (raw?: ValidationFieldKey[]): ValidationFieldKey[] => {
+    if (!Array.isArray(raw)) return [];
+    const unique: ValidationFieldKey[] = [];
+    for (const f of raw) {
+      if (ALL_VALIDATION_FIELDS.includes(f) && !unique.includes(f)) {
+        unique.push(f);
+      }
+    }
+    return unique;
+  };
+
+  const defaultFields = normalizeFields(input.defaultFields);
+
+  const rawFullMarkdown = String(input.article.fullMarkdown || '').trim();
+  const hasFullMarkdown = rawFullMarkdown.length >= 40;
+  const fullMarkdownBody = hasFullMarkdown
+    ? rawFullMarkdown.slice(0, MAX_FULL_MARKDOWN_VALIDATION_CHARS)
+    : '';
+
+  const sectionContent: Record<ValidationFieldKey, string> = {
+    title: String(input.article.title || '').trim().slice(0, 2000),
+    abstract: String(input.article.abstract || '').trim().slice(0, 15000),
+    keywords: String(input.article.keywords || '').trim().slice(0, 2500),
+    introduction: String(input.article.introductionText || '').trim().slice(0, 45000),
+    methodology: String(input.article.methodologyText || '').trim().slice(0, 45000),
+    results: String(input.article.resultsText || '').trim().slice(0, 45000),
+    resume: String(input.article.resumeText || '').trim().slice(0, 25000),
+    conclusion: String(input.article.conclusionText || '').trim().slice(0, 45000),
+  };
+
+  // Automatic server-side structural extraction from fullMarkdown if body sections were not yet extracted
+  if (
+    hasFullMarkdown &&
+    !sectionContent.introduction &&
+    !sectionContent.methodology &&
+    !sectionContent.results &&
+    !sectionContent.conclusion
+  ) {
+    const parsedFromMd = extractSectionsFromMarkdown(rawFullMarkdown);
+    sectionContent.introduction = (parsedFromMd.introductionText || '').trim().slice(0, 45000);
+    sectionContent.methodology = (parsedFromMd.methodologyText || '').trim().slice(0, 45000);
+    sectionContent.results = (parsedFromMd.resultsText || '').trim().slice(0, 45000);
+    sectionContent.resume = (parsedFromMd.resumeText || '').trim().slice(0, 25000);
+    sectionContent.conclusion = (parsedFromMd.conclusionText || '').trim().slice(0, 45000);
+  }
+
+  const populatedAllKeys: ValidationFieldKey[] = ALL_VALIDATION_FIELDS.filter(
+    (f) => sectionContent[f].length > 0
+  );
+
+  if (!hasFullMarkdown && populatedAllKeys.length === 0) {
+    return {
+      answers: activeQuestions.map((q) => ({
+        questionId: q.id,
+        questionCode: q.code,
+        questionTextSnapshot: q.text.trim(),
+        verdict: 'no',
+        justification:
+          'No article sections or Markdown document contain available text. Download the paper PDF in Stage 2 or populate the article sections.',
+        evidenceQuote: '',
+        evidenceSection: 'none',
+      })),
+      coherence:
+        activeCriteria.length > 0
+          ? {
+              overallStatus: 'incoherent',
+              overallSummary:
+                'Insufficient article text to evaluate methodological and empirical coherence.',
+              dimensions: activeCriteria.map((c) => ({
+                criterionId: c.id,
+                code: c.code,
+                label: c.label,
+                status: 'incoherent',
+                justification: 'No text available in this article to inspect.',
+                evidenceQuote: '',
+                evidenceSection: 'none',
+              })),
+              coherenceGaps: ['Full Markdown document and abstract sections are missing.'],
+            }
+          : undefined,
+      fieldsEvaluated: [],
+      modelUsed: normalizeGeminiModel(options?.model),
+    };
+  }
+
+  const effectiveFieldsByQuestion = new Map<string, ValidationFieldKey[]>();
+  const unionSelectedSet = new Set<ValidationFieldKey>();
+  let anyQuestionUnrestricted = activeQuestions.length === 0;
+  for (const q of activeQuestions) {
+    const override = normalizeFields(q.fieldsOverride);
+    const eff = override.length > 0 ? override : defaultFields;
+    effectiveFieldsByQuestion.set(q.id, eff);
+    if (eff.length === 0) {
+      anyQuestionUnrestricted = true;
+    } else {
+      for (const f of eff) unionSelectedSet.add(f);
+    }
+  }
+
+  const unionSelectedFields = ALL_VALIDATION_FIELDS.filter((f) => unionSelectedSet.has(f));
+  const useStrictlySelectedExtractedSections =
+    !anyQuestionUnrestricted &&
+    activeCriteria.length === 0 &&
+    unionSelectedFields.some((f) => sectionContent[f].length > 0);
+
+  const selectedExtractedBlock = (
+    useStrictlySelectedExtractedSections ? unionSelectedFields : populatedAllKeys
+  )
+    .filter((key) => sectionContent[key].length > 0)
+    .map(
+      (key) =>
+        `=== SECTION: ${key.toUpperCase()} (${VALIDATION_FIELD_PROMPT_LABELS[key]}) ===\n${sectionContent[key]}`
+    )
+    .join('\n\n');
+
+  const articleContentBlock = useStrictlySelectedExtractedSections
+    ? selectedExtractedBlock
+    : hasFullMarkdown
+    ? `${selectedExtractedBlock ? `${selectedExtractedBlock}\n\n` : ''}=== FULL ARTICLE MARKDOWN (.MD) DOCUMENT (COMPLETE PAPER INCLUDING HEADINGS, TABLES, FORMULAS, DISCUSSION & LIMITATIONS) ===\n${fullMarkdownBody}`
+    : selectedExtractedBlock;
+
+  const questionsBlock = activeQuestions
+    .map((q) => {
+      const reqFields = effectiveFieldsByQuestion.get(q.id) || [];
+      const scopeDesc =
+        reqFields.length === 0
+          ? hasFullMarkdown
+            ? 'ENTIRE FULL MARKDOWN DOCUMENT (all sections, tables, formulas, discussion, limitations, and conclusions)'
+            : `ALL AVAILABLE SECTIONS (${populatedAllKeys.join(', ')})`
+          : `STRICTLY ONLY EXTRACTED SECTIONS: ${reqFields.join(', ')}`;
+      const missingForQ =
+        reqFields.length > 0 ? reqFields.filter((f) => sectionContent[f].length === 0) : [];
+      return [
+        `- ID: "${q.id}" | Code: "${q.code}"`,
+        `  Question: ${q.text.trim()}`,
+        q.criteria?.trim() ? `  Acceptance Criteria: ${q.criteria.trim()}` : null,
+        `  Permitted Scope: ${scopeDesc}`,
+        missingForQ.length > 0
+          ? `  Note: Empty or absent sections in this paper: ${missingForQ.join(', ')}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join('\n');
+    })
+    .join('\n\n');
+
+  const coherenceBlock = activeCriteria
+    .map(
+      (c) =>
+        `- Criterion ID: "${c.id}" | Code: "${c.code}" | Dimension: ${c.label}\n  Evaluation Requirement: ${c.description}`
+    )
+    .join('\n');
+
+  const projectContextBlock = [
+    input.projectContext.name ? `Project Title: ${input.projectContext.name}` : '',
+    input.projectContext.researchTopic
+      ? `Research Topic / Domain: ${input.projectContext.researchTopic}`
+      : '',
+    input.projectContext.researchObjective
+      ? `Core Research Objective: ${input.projectContext.researchObjective}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const systemInstruction = `You are a rigorous senior academic reviewer performing a unified systematic-review evaluation in academic English.
+You have TWO tasks in a single JSON response:
+1. CUSTOM SCREENING QUESTIONS: For each question ID, evaluate ONLY its Permitted Scope (when evaluating the full Markdown document, use headings, data tables, formulas, discussion, limitations, and conclusions as evidence) and return verdict ("yes" | "partial" | "no"), objective academic English justification (1-3 sentences), verbatim evidenceQuote, and evidenceSection.
+2. SCIENTIFIC COHERENCE AUDIT: Inspect the ENTIRE paper (objectives, methodology, empirical data tables, mathematical formulas/results, discussion, threats to validity/limitations, and conclusions) to audit whether the article forms a scientifically coherent, interlocked study aligned with the research project's topic and objective:
+   - Check not just whether a tool, method, or concept is mentioned, but HOW it was used, what empirical DATA, tables, or formulas substantiate it, whether the METHODOLOGY is transparent and appropriate, and whether Objectives -> Methodology -> Data/Results -> Conclusion logically tie together without unsupported leaps.
+   - For each coherence criterion, assign status: "coherent" (strong, explicit alignment and evidence), "partial" (incomplete details, missing methodological transparency, or only abstract-level evidence), or "incoherent" (superficial mention only, disconnected claims, missing empirical backing, or off-topic).
+   - Provide an overallStatus ("coherent" | "partial" | "incoherent"), a concise overallSummary (2-3 sentences), and a coherenceGaps array listing concrete breaks/weaknesses (empty array if strongly coherent).
+All text outputs must be in crisp, objective academic English. evidenceSection must be one of: title, abstract, keywords, introduction, methodology, results, resume, conclusion, multiple, none.`;
+
+  const prompt = `${projectContextBlock ? `RESEARCH PROJECT CONTEXT:\n${projectContextBlock}\n\n` : ''}${hasFullMarkdown ? 'FULL ARTICLE CONTENT (MARKDOWN):' : 'ARTICLE SECTIONS AVAILABLE:'}
+${articleContentBlock}
+
+${activeQuestions.length > 0 ? `PART 1 — CUSTOM QUESTIONS TO VALIDATE:\n${questionsBlock}\n` : 'PART 1 — No custom questions requested (return empty answers array).\n'}
+${activeCriteria.length > 0 ? `PART 2 — SCIENTIFIC COHERENCE CRITERIA TO AUDIT:\n${coherenceBlock}\n` : 'PART 2 — No coherence criteria requested.\n'}
+Return valid JSON adhering strictly to the schema.`;
+
+  const { parsed, modelUsed } = await generateStructuredJsonWithRetry(
+    {
+      contents: prompt,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            answers: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  questionId: { type: Type.STRING },
+                  verdict: { type: Type.STRING },
+                  justification: { type: Type.STRING },
+                  evidenceQuote: { type: Type.STRING },
+                  evidenceSection: { type: Type.STRING },
+                },
+                required: [
+                  'questionId',
+                  'verdict',
+                  'justification',
+                  'evidenceQuote',
+                  'evidenceSection',
+                ],
+              },
+            },
+            coherence: {
+              type: Type.OBJECT,
+              properties: {
+                overallStatus: { type: Type.STRING },
+                overallSummary: { type: Type.STRING },
+                coherenceGaps: { type: Type.ARRAY, items: { type: Type.STRING } },
+                dimensions: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      criterionId: { type: Type.STRING },
+                      status: { type: Type.STRING },
+                      justification: { type: Type.STRING },
+                      evidenceQuote: { type: Type.STRING },
+                      evidenceSection: { type: Type.STRING },
+                    },
+                    required: [
+                      'criterionId',
+                      'status',
+                      'justification',
+                      'evidenceQuote',
+                      'evidenceSection',
+                    ],
+                  },
+                },
+              },
+              required: ['overallStatus', 'overallSummary', 'coherenceGaps', 'dimensions'],
+            },
+          },
+          required: ['answers', 'coherence'],
+        },
+      },
+    },
+    (obj) => Array.isArray(obj.answers),
+    options
+  );
+
+  const validSections = new Set<string>([...ALL_VALIDATION_FIELDS, 'multiple', 'none']);
+
+  const rawAnswers = Array.isArray(parsed.answers)
+    ? (parsed.answers as Array<Record<string, unknown>>)
+    : [];
+  const answerById = new Map<string, Record<string, unknown>>();
+  rawAnswers.forEach((item) => {
+    const id = String(item?.questionId || '').trim();
+    if (id) answerById.set(id, item);
+  });
+
+  const normalizedAnswers: QuestionValidationAnswer[] = activeQuestions.map((q, idx) => {
+    const raw = answerById.get(q.id) || rawAnswers[idx] || {};
+    const v = String(raw.verdict || '').toLowerCase().trim();
+    const verdict: ValidationVerdict = v === 'yes' ? 'yes' : v === 'partial' ? 'partial' : 'no';
+    const rawSec = String(raw.evidenceSection || 'none').toLowerCase().trim();
+    const evidenceSection = (
+      validSections.has(rawSec) ? rawSec : 'none'
+    ) as QuestionValidationAnswer['evidenceSection'];
+    const reqFields = effectiveFieldsByQuestion.get(q.id) || [];
+    const missingRequestedSections =
+      reqFields.length > 0 ? reqFields.filter((f) => sectionContent[f].length === 0) : [];
+
+    return {
+      questionId: q.id,
+      questionCode: q.code,
+      questionTextSnapshot: q.text.trim(),
+      verdict,
+      justification:
+        String(raw.justification || '').trim() ||
+        'Unable to generate a detailed justification for this question.',
+      evidenceQuote: String(raw.evidenceQuote || '').trim(),
+      evidenceSection,
+      missingRequestedSections:
+        missingRequestedSections.length > 0 ? missingRequestedSections : undefined,
+    };
+  });
+
+  let coherence: CoherenceEvaluation | undefined;
+  if (activeCriteria.length > 0) {
+    const rawCoh = (parsed.coherence || {}) as Record<string, unknown>;
+    const rawDims = Array.isArray(rawCoh.dimensions)
+      ? (rawCoh.dimensions as Array<Record<string, unknown>>)
+      : [];
+    const dimById = new Map<string, Record<string, unknown>>();
+    rawDims.forEach((d) => {
+      const id = String(d?.criterionId || '').trim();
+      if (id) dimById.set(id, d);
+    });
+
+    const parseStatus = (val: unknown): CoherenceStatus => {
+      const s = String(val || '').toLowerCase().trim();
+      if (s === 'coherent') return 'coherent';
+      if (s === 'partial') return 'partial';
+      return 'incoherent';
+    };
+
+    const dimensions: CoherenceDimensionResult[] = activeCriteria.map((c, idx) => {
+      const raw = dimById.get(c.id) || rawDims[idx] || {};
+      const rawSec = String(raw.evidenceSection || 'none').toLowerCase().trim();
+      return {
+        criterionId: c.id,
+        code: c.code,
+        label: c.label,
+        status: parseStatus(raw.status),
+        justification:
+          String(raw.justification || '').trim() ||
+          'Unable to verify this coherence dimension from available sections.',
+        evidenceQuote: String(raw.evidenceQuote || '').trim(),
+        evidenceSection: (validSections.has(rawSec)
+          ? rawSec
+          : 'none') as CoherenceDimensionResult['evidenceSection'],
+      };
+    });
+
+    const rawGaps = Array.isArray(rawCoh.coherenceGaps)
+      ? (rawCoh.coherenceGaps as unknown[])
+          .map((g) => String(g || '').trim())
+          .filter(Boolean)
+      : [];
+
+    coherence = {
+      overallStatus: parseStatus(rawCoh.overallStatus),
+      overallSummary:
+        String(rawCoh.overallSummary || '').trim() ||
+        'Coherence audit completed across the available article sections.',
+      dimensions,
+      coherenceGaps: rawGaps,
+    };
+  }
+
+  return {
+    answers: normalizedAnswers,
+    coherence,
+    fieldsEvaluated: populatedAllKeys,
+    modelUsed,
+  };
+}
+
+// ============================================================================
+// Base / Anchor PDF Framework Extraction (Generalist Synthesis Studio)
+// ============================================================================
+export async function extractFrameworkFromBasePdf(
+  input: {
+    filename: string;
+    documentText: string;
+    researchTopic?: string;
+    researchObjective?: string;
+  },
+  options?: GeminiExecutionOptions
+): Promise<Omit<BaseDocumentSpec, 'id' | 'uploadedAt'>> {
+  const excerpt = input.documentText.trim().slice(0, 26000);
+  if (excerpt.length < 100) {
+    throw new Error('Base document text is too short to extract a conceptual framework.');
+  }
+
+  const systemInstruction = `You are a senior research methodologist. Given a foundational/anchor academic paper (PDF text), extract its conceptual framework so a researcher can use it to structure a systematic review and compare new literature against it.
+Output strictly in crisp academic English:
+- title: The paper's clean title.
+- summary: Concise 2-4 sentence summary of the paper's core framework, taxonomy, or research model.
+- extractedDimensions: 4 to 10 key analytical themes/dimensions identified in the anchor paper.
+- suggestedColumns: 4 to 7 comparative evidence table columns tailored to compare new studies against this anchor paper (each with label + concise description).
+- suggestedBuckets: 3 to 6 framework buckets or quadrants (e.g., taxonomy categories, 4 quadrants, or lifecycle axes) with title + subtitle.
+- suggestedQuestions: 3 to 5 screening/validation research questions (code Q1..Qn, text, criteria) to check whether candidate papers rigorously address and extend this topic.`;
+
+  const prompt = `${input.researchTopic ? `Project Topic: ${input.researchTopic}\n` : ''}${
+    input.researchObjective ? `Project Objective: ${input.researchObjective}\n` : ''
+  }Filename: ${input.filename}
+
+ANCHOR PAPER TEXT EXCERPT:
+${excerpt}
+
+Extract the structured conceptual framework JSON.`;
+
+  const { parsed } = await generateStructuredJsonWithRetry(
+    {
+      contents: prompt,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            summary: { type: Type.STRING },
+            extractedDimensions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            suggestedColumns: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  label: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                },
+                required: ['label', 'description'],
+              },
+            },
+            suggestedBuckets: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  title: { type: Type.STRING },
+                  subtitle: { type: Type.STRING },
+                },
+                required: ['title', 'subtitle'],
+              },
+            },
+            suggestedQuestions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  code: { type: Type.STRING },
+                  text: { type: Type.STRING },
+                  criteria: { type: Type.STRING },
+                },
+                required: ['code', 'text', 'criteria'],
+              },
+            },
+          },
+          required: [
+            'title',
+            'summary',
+            'extractedDimensions',
+            'suggestedColumns',
+            'suggestedBuckets',
+            'suggestedQuestions',
+          ],
+        },
+      },
+    },
+    (obj) => typeof obj.title === 'string' && Array.isArray(obj.suggestedColumns),
+    options
+  );
+
+  return {
+    filename: input.filename,
+    title: String(parsed.title || input.filename).trim(),
+    summary: String(parsed.summary || '').trim(),
+    extractedDimensions: Array.isArray(parsed.extractedDimensions)
+      ? (parsed.extractedDimensions as unknown[]).map((d) => String(d).trim()).filter(Boolean)
+      : [],
+    suggestedColumns: Array.isArray(parsed.suggestedColumns)
+      ? (parsed.suggestedColumns as Array<Record<string, unknown>>)
+          .map((c) => ({
+            label: String(c.label || '').trim(),
+            description: String(c.description || '').trim(),
+          }))
+          .filter((c) => c.label.length > 0)
+      : [],
+    suggestedBuckets: Array.isArray(parsed.suggestedBuckets)
+      ? (parsed.suggestedBuckets as Array<Record<string, unknown>>)
+          .map((b) => ({
+            title: String(b.title || '').trim(),
+            subtitle: String(b.subtitle || '').trim(),
+          }))
+          .filter((b) => b.title.length > 0)
+      : [],
+    suggestedQuestions: Array.isArray(parsed.suggestedQuestions)
+      ? (parsed.suggestedQuestions as Array<Record<string, unknown>>)
+          .map((q, i) => ({
+            code: String(q.code || `Q${i + 1}`).trim(),
+            text: String(q.text || '').trim(),
+            criteria: String(q.criteria || '').trim(),
+          }))
+          .filter((q) => q.text.length > 0)
+      : [],
+  };
+}
+
+// ============================================================================
+// Dynamic Custom Synthesis View Generator (Comparative Table OR Framework Board)
+// ============================================================================
+export async function synthesizeCustomView(
+  input: {
+    projectContext: {
+      name: string;
+      researchTopic: string;
+      researchObjective: string;
+    };
+    view: CustomSynthesisView;
+    articles: ArticleRecord[];
+  },
+  options?: GeminiExecutionOptions
+): Promise<{
+  changeSummary: string;
+  tableEntries?: SynthesisTableEntry[];
+  boardEntries?: SynthesisBoardEntry[];
+  modelUsed: ModelUsedLabel;
+}> {
+  const usableArticles = input.articles.slice(0, 60);
+  if (usableArticles.length === 0) {
+    throw new Error('Provide at least one article with extracted text or validation results.');
+  }
+
+  const articlesDigest = usableArticles
+    .map((a) => {
+      const parts = [
+        `[${a.id}] (Row ${a.rowIndex}) ${a.title} (${a.year || 'n.d.'}, ${a.venue || 'Unknown venue'}, Citations: ${
+          typeof a.citationCount === 'number' ? a.citationCount : 'n/a'
+        })`,
+      ];
+      if (a.abstract) parts.push(`Abstract: ${a.abstract.slice(0, 600)}`);
+      if (a.methodologyText) parts.push(`Methodology: ${a.methodologyText.slice(0, 700)}`);
+      if (a.resultsText) parts.push(`Results: ${a.resultsText.slice(0, 700)}`);
+      if (a.conclusionText) parts.push(`Conclusion: ${a.conclusionText.slice(0, 700)}`);
+      if (a.analysis?.summary) parts.push(`Summary: ${a.analysis.summary}`);
+      if (a.questionValidation?.coherence) {
+        parts.push(
+          `Coherence (${a.questionValidation.coherence.overallStatus}): ${a.questionValidation.coherence.overallSummary}`
+        );
+      }
+      if (a.questionValidation?.answers?.length) {
+        parts.push(
+          `Validation: ${a.questionValidation.answers
+            .map((ans) => `${ans.questionCode}=${ans.verdict}`)
+            .join(', ')}`
+        );
+      }
+      return parts.join('\n');
+    })
+    .join('\n\n---\n\n');
+
+  if (input.view.kind === 'table') {
+    const columns = input.view.columns || [];
+    if (columns.length === 0) {
+      throw new Error('Add at least one column to this comparative table before synthesizing.');
+    }
+
+    const colSpec = columns
+      .map((c) => `- Column ID "${c.id}": ${c.label} (${c.description || 'Extract concisely'})`)
+      .join('\n');
+
+    const systemInstruction = `You are a systematic literature review synthesizer. Populate a comparative evidence table strictly in concise academic English based ONLY on the provided articles.
+For EACH article provided, extract a crisp, factual cell value for EVERY column ID listed. Never fabricate data—if an article does not report information for a column, write "Not reported". Also write a concise 1-sentence rationale per article and an overall changeSummary (2-3 sentences).`;
+
+    const prompt = `PROJECT: ${input.projectContext.name}
+TOPIC: ${input.projectContext.researchTopic || 'General academic research'}
+OBJECTIVE: ${input.projectContext.researchObjective || 'Synthesize evidence across studies'}
+
+VIEW: ${input.view.title} — ${input.view.description}
+COLUMNS TO POPULATE:
+${colSpec}
+
+ARTICLES (${usableArticles.length}):
+${articlesDigest}
+
+Return JSON with "changeSummary" and "rows" (one row per articleId with "cellValues" array of {columnId, value}).`;
+
+    const { parsed, modelUsed } = await generateStructuredJsonWithRetry(
+      {
+        contents: prompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              changeSummary: { type: Type.STRING },
+              rows: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    articleId: { type: Type.STRING },
+                    rationale: { type: Type.STRING },
+                    cellValues: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          columnId: { type: Type.STRING },
+                          value: { type: Type.STRING },
+                        },
+                        required: ['columnId', 'value'],
+                      },
+                    },
+                  },
+                  required: ['articleId', 'rationale', 'cellValues'],
+                },
+              },
+            },
+            required: ['changeSummary', 'rows'],
+          },
+        },
+      },
+      (obj) => Array.isArray(obj.rows),
+      options
+    );
+
+    const existingByArticle = new Map(
+      (input.view.tableEntries || []).map((e) => [e.articleId || e.code, e])
+    );
+    const articleById = new Map(usableArticles.map((a) => [a.id, a]));
+    const rawRows = Array.isArray(parsed.rows)
+      ? (parsed.rows as Array<Record<string, unknown>>)
+      : [];
+
+    const tableEntries: SynthesisTableEntry[] = rawRows.map((row, idx) => {
+      const artId = String(row.articleId || usableArticles[idx]?.id || `ROW-${idx + 1}`).trim();
+      const art = articleById.get(artId);
+      const prev = existingByArticle.get(artId);
+      const nextCells: Record<string, string> = {};
+      const cellArr = Array.isArray(row.cellValues)
+        ? (row.cellValues as Array<Record<string, unknown>>)
+        : [];
+      for (const c of cellArr) {
+        const cid = String(c.columnId || '').trim();
+        if (cid) nextCells[cid] = String(c.value || '').trim();
+      }
+
+      const prevCells = prev?.cells || {};
+      const hadPrevious = Boolean(prev && Object.keys(prevCells).length > 0);
+      const changed =
+        !hadPrevious ||
+        columns.some((col) => (prevCells[col.id] || '').trim() !== (nextCells[col.id] || '').trim());
+
+      return {
+        id: prev?.id || `row-${artId}`,
+        articleId: artId,
+        code: art ? `${art.id} (R${art.rowIndex})` : artId,
+        title: art?.title || prev?.title || artId,
+        cells: hadPrevious ? prevCells : nextCells,
+        proposedCells: nextCells,
+        hasChanges: changed,
+        rationale: String(row.rationale || '').trim(),
+        supportingArticleIds: art ? [art.id] : [],
+        decision: hadPrevious && changed ? 'pending' : 'accepted',
+      };
+    });
+
+    return {
+      changeSummary: String(parsed.changeSummary || 'Comparative table synthesized in English.').trim(),
+      tableEntries,
+      modelUsed,
+    };
+  }
+
+  // Board / Framework synthesis (N buckets or 2x2 quadrants)
+  const buckets = input.view.buckets || [];
+  if (buckets.length === 0) {
+    throw new Error('Add at least one bucket/quadrant to this framework board before synthesizing.');
+  }
+
+  const bucketSpec = buckets
+    .map((b) => `- Bucket ID "${b.id}": ${b.title} (${b.subtitle || ''})`)
+    .join('\n');
+
+  const existingItems = (input.view.boardEntries || [])
+    .map((e) => `- [${e.id}] Bucket "${e.bucketId}": ${e.label} (${e.status})`)
+    .join('\n');
+
+  const systemInstruction = `You are a systematic review framework synthesizer. Synthesize recurring themes, findings, risks, methods, or insights from the articles into the user's defined framework buckets strictly in academic English.
+Every synthesized item MUST cite concrete supportingArticleIds from the provided list (e.g. ["ART-001", "ART-004"]). Keep existing baseline items when still supported ("reinforced"), refine them if evidence expands them ("updated"), and add genuinely novel recurring themes ("new").`;
+
+  const prompt = `PROJECT: ${input.projectContext.name}
+TOPIC: ${input.projectContext.researchTopic || 'General academic research'}
+OBJECTIVE: ${input.projectContext.researchObjective || 'Synthesize evidence across studies'}
+
+FRAMEWORK BOARD: ${input.view.title} — ${input.view.description}
+BUCKETS:
+${bucketSpec}
+
+EXISTING ITEMS:
+${existingItems || '(None yet — synthesize initial themes directly from the articles.)'}
+
+ARTICLES (${usableArticles.length}):
+${articlesDigest}
+
+Return JSON with "changeSummary" and "items" array.`;
+
+  const { parsed, modelUsed } = await generateStructuredJsonWithRetry(
+    {
+      contents: prompt,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            changeSummary: { type: Type.STRING },
+            items: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  bucketId: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  label: { type: Type.STRING },
+                  status: { type: Type.STRING },
+                  explanation: { type: Type.STRING },
+                  supportingArticleIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['bucketId', 'label', 'status', 'explanation', 'supportingArticleIds'],
+              },
+            },
+          },
+          required: ['changeSummary', 'items'],
+        },
+      },
+    },
+    (obj) => Array.isArray(obj.items),
+    options
+  );
+
+  const validBucketIds = new Set(buckets.map((b) => b.id));
+  const validArticleIds = new Set(usableArticles.map((a) => a.id));
+  const rawItems = Array.isArray(parsed.items)
+    ? (parsed.items as Array<Record<string, unknown>>)
+    : [];
+
+  const boardEntries: SynthesisBoardEntry[] = rawItems
+    .map((it, idx) => {
+      const rawBucket = String(it.bucketId || '').trim();
+      const bucketId = validBucketIds.has(rawBucket) ? rawBucket : buckets[0].id;
+      const rawStatus = String(it.status || 'new').toLowerCase().trim();
+      const status: SynthesisBoardEntry['status'] =
+        rawStatus === 'baseline' ||
+        rawStatus === 'reinforced' ||
+        rawStatus === 'updated' ||
+        rawStatus === 'new'
+          ? rawStatus
+          : 'new';
+      const supporting = Array.isArray(it.supportingArticleIds)
+        ? (it.supportingArticleIds as unknown[])
+            .map((id) => String(id).trim())
+            .filter((id) => validArticleIds.has(id))
+        : [];
+      return {
+        id: `bitem-${Date.now()}-${idx}`,
+        bucketId,
+        category: String(it.category || '').trim() || undefined,
+        label: String(it.label || '').trim(),
+        status,
+        explanation: String(it.explanation || '').trim(),
+        supportingArticleIds: Array.from(new Set(supporting)),
+        accepted: true,
+      };
+    })
+    .filter((e) => e.label.length > 0);
+
+  return {
+    changeSummary: String(parsed.changeSummary || 'Framework board synthesized in English.').trim(),
+    boardEntries,
+    modelUsed,
+  };
+}
+

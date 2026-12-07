@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Sparkles, RefreshCw, Plus, Check, X } from 'lucide-react';
+import { Sparkles, RefreshCw, Plus, Check, X, Trash2 } from 'lucide-react';
 import type { ArticleRecord, TetradItem, TetradQuadrant } from '../types';
 import { TETRAD_QUADRANT_META } from '../data/baseline';
 import { useI18n } from '../i18n/I18nContext';
 
 interface TetradViewProps {
+  researchTopic?: string;
   tetrad: TetradItem[];
   articles: ArticleRecord[];
   changeSummary?: string;
@@ -14,6 +15,7 @@ interface TetradViewProps {
   onToggleAcceptItem: (id: string) => void;
   onUpdateItem: (id: string, patch: Partial<TetradItem>) => void;
   onAddManualItem: (item: Omit<TetradItem, 'id'>) => void;
+  onDeleteItem?: (id: string) => void;
   onInspectArticle: (articleId: string) => void;
 }
 
@@ -22,6 +24,7 @@ type TetradFilter = 'all' | 'changed' | 'evidenced';
 const QUADRANTS: TetradQuadrant[] = ['enhances', 'reverses', 'retrieves', 'obsolesces'];
 
 export const TetradView: React.FC<TetradViewProps> = ({
+  researchTopic,
   tetrad,
   articles,
   changeSummary,
@@ -31,6 +34,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
   onToggleAcceptItem,
   onUpdateItem,
   onAddManualItem,
+  onDeleteItem,
   onInspectArticle,
 }) => {
   const { isEn, pick } = useI18n();
@@ -41,7 +45,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
   const [newExplanation, setNewExplanation] = useState('');
 
   const statusMetaMap: Record<TetradItem['status'], { text: string; color: string }> = {
-    baseline: { text: pick('Base PDF', 'Baseline PDF'), color: 'text-[#64748B]' },
+    baseline: { text: pick('Base', 'Baseline'), color: 'text-[#64748B]' },
     reinforced: { text: pick('Reforçado', 'Reinforced'), color: 'text-[#1D4ED8]' },
     updated: { text: pick('Atualizado', 'Updated'), color: 'text-[#B45309]' },
     new: { text: pick('Novo na Tétrade', 'New in Tetrad'), color: 'text-[#15803D]' },
@@ -49,24 +53,35 @@ export const TetradView: React.FC<TetradViewProps> = ({
 
   const quadrantSubtitleMap: Record<TetradQuadrant, string> = {
     enhances: pick(
-      'O que a GenAI amplifica ou acelera no SDLC',
-      'What GenAI amplifies or accelerates in the SDLC'
+      'O que o fenômeno ou tecnologia estudada amplifica ou acelera',
+      'What the studied phenomenon or technology amplifies or accelerates'
     ),
     reverses: pick(
-      'No que se reverte quando levada ao extremo',
-      'What it flips into when pushed to its extreme'
+      'Quais efeitos reversos, riscos ou limites emergem sob uso intenso',
+      'What reversals, risks, or limits emerge when pushed to the extreme'
     ),
     retrieves: pick(
-      'O que traz de volta de práticas anteriores',
-      'What earlier practices it brings back into relevance'
+      'Quais práticas, conceitos ou dinâmicas anteriores são resgatados',
+      'What earlier practices, concepts, or dynamics it brings back'
     ),
     obsolesces: pick(
-      'O que tende a tornar obsoleto ou deslocar',
-      'What manual practices it displaces or makes obsolete'
+      'O que tende a ser substituído, reduzido ou tornado obsoleto',
+      'What existing practices it displaces or renders obsolete'
     ),
   };
 
-  const analyzedCount = useMemo(() => articles.filter((a) => a.analysis).length, [articles]);
+  const eligibleCount = useMemo(
+    () =>
+      articles.filter(
+        (a) =>
+          Boolean(a.analysis) ||
+          a.questionValidation?.status === 'completed' ||
+          a.conclusionText.trim().length >= 60 ||
+          a.abstract.trim().length >= 60
+      ).length,
+    [articles]
+  );
+
   const articleMap = useMemo(() => new Map(articles.map((a) => [a.id, a])), [articles]);
 
   const modifiedItems = useMemo(
@@ -85,12 +100,12 @@ export const TetradView: React.FC<TetradViewProps> = ({
     if (!addingQuadrant || !newLabel.trim()) return;
     onAddManualItem({
       quadrant: addingQuadrant,
-      category: addingQuadrant === 'enhances' ? newCategory.trim() || 'New Capabilities' : undefined,
+      category: addingQuadrant === 'enhances' ? newCategory.trim() || 'Core Capabilities' : undefined,
       label: newLabel.trim(),
       status: 'new',
       changeExplanation:
         newExplanation.trim() ||
-        'Item added manually by the researcher after reviewing article conclusions.',
+        'Item added manually by the researcher during synthesis.',
       supportingArticleIds: [],
       accepted: true,
     });
@@ -100,58 +115,67 @@ export const TetradView: React.FC<TetradViewProps> = ({
     setNewExplanation('');
   };
 
+  const isEmpty = tetrad.length === 0;
+
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
-            {pick(
-              'Tétrade de McLuhan — GenAI Copilots in SDLC',
-              'McLuhan Tetrad — GenAI Copilots in SDLC'
-            )}
+            {pick('Tétrade de McLuhan', "McLuhan's Tetrad")}
           </h1>
           <p className="mt-1 text-sm text-[#475569] max-w-3xl">
+            {researchTopic ? (
+              <>
+                <span className="font-medium text-[#0F172A]">
+                  {pick('Tema:', 'Topic:')} {researchTopic}
+                </span>
+                {' · '}
+              </>
+            ) : null}
             {pick(
-              'Linha de base pré-carregada da página 1 do PDF. Cruza as conclusões raspadas para identificar itens reforçados, atualizados ou inéditos com explicação explícita em inglês do que modificou.',
-              'Baseline pre-loaded from page 1 of the reference PDF. Cross-references extracted conclusions to identify reinforced, updated, or newly emerging items with explicit English explanations.'
+              'Estruture os quatro quadrantes (Enhances, Reverses, Retrieves, Obsolesces) a partir dos artigos validados e analisados do projeto ou construa a matriz manualmente.',
+              'Synthesize the four quadrants (Enhances, Reverses, Retrieves, Obsolesces) directly from validated and analyzed articles in this project, or curate items manually.'
             )}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex items-center gap-1 rounded-lg bg-[#E2E8F0]/70 p-1">
-            {(
-              [
-                { id: 'all', label: pick('Todos', 'All') },
-                {
-                  id: 'changed',
-                  label: pick(
-                    `Novos / Alterados (${modifiedItems.length})`,
-                    `New / Updated (${modifiedItems.length})`
-                  ),
-                },
-                { id: 'evidenced', label: pick('Com Novas Evidências', 'With New Evidence') },
-              ] as Array<{ id: TetradFilter; label: string }>
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 tabular-nums ${
-                  filter === tab.id
-                    ? 'bg-white text-[#0F172A] shadow-xs'
-                    : 'text-[#475569] hover:text-[#0F172A]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
+          {!isEmpty && (
+            <div className="inline-flex items-center gap-1 rounded-lg bg-[#E2E8F0]/70 p-1">
+              {(
+                [
+                  { id: 'all', label: pick(`Todos (${tetrad.length})`, `All (${tetrad.length})`) },
+                  {
+                    id: 'changed',
+                    label: pick(
+                      `Novos / Alterados (${modifiedItems.length})`,
+                      `New / Updated (${modifiedItems.length})`
+                    ),
+                  },
+                  { id: 'evidenced', label: pick('Com Evidências', 'With Evidence') },
+                ] as Array<{ id: TetradFilter; label: string }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                    filter === tab.id
+                      ? 'bg-white text-[#0F172A] shadow-xs'
+                      : 'text-[#475569] hover:text-[#0F172A]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           <button
             type="button"
-            disabled={isSynthesizing || analyzedCount === 0}
+            disabled={isSynthesizing || eligibleCount === 0}
             onClick={onRunSynthesis}
             className="inline-flex items-center gap-2 h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
           >
@@ -161,114 +185,160 @@ export const TetradView: React.FC<TetradViewProps> = ({
               <Sparkles className="w-3.5 h-3.5" />
             )}
             {isSynthesizing
-              ? pick('Atualizando Tétrade...', 'Updating Tetrad...')
+              ? pick('Sintetizando Tétrade...', 'Synthesizing Tetrad...')
+              : isEmpty
+              ? pick(
+                  `Gerar Tétrade Inicial (${eligibleCount} artigo${eligibleCount === 1 ? '' : 's'})`,
+                  `Generate Initial Tetrad (${eligibleCount} article${eligibleCount === 1 ? '' : 's'})`
+                )
               : pick(
-                  `Sintetizar com ${analyzedCount} Artigo${analyzedCount === 1 ? '' : 's'}`,
-                  `Synthesize with ${analyzedCount} Article${analyzedCount === 1 ? '' : 's'}`
+                  `Atualizar com ${eligibleCount} Artigo${eligibleCount === 1 ? '' : 's'}`,
+                  `Update with ${eligibleCount} Article${eligibleCount === 1 ? '' : 's'}`
                 )}
           </button>
         </div>
       </div>
 
-      {/* Explanation of Tetrad Modifications */}
-      <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
-          <h2 className="text-base font-semibold text-[#0F172A]">
-            {pick('Explicação das Modificações na Tétrade', 'Explanation of Tetrad Modifications')}
-          </h2>
-          {lastSynthesizedAt && (
-            <span className="text-xs font-mono tabular-nums text-[#64748B]">
-              {pick('Última síntese:', 'Last synthesis:')}{' '}
-              {new Date(lastSynthesizedAt).toLocaleString(isEn ? 'en-US' : 'pt-BR')}
-            </span>
-          )}
-        </div>
-
-        {changeSummary ? (
-          <p className="text-sm leading-relaxed text-[#334155]">{changeSummary}</p>
-        ) : (
-          <p className="text-sm text-[#64748B]">
-            {pick(
-              'Nenhuma síntese executada ainda. Após analisar as conclusões dos artigos na aba anterior, clique em ',
-              'No synthesis has been run yet. After analyzing article conclusions in the previous tab, click '
-            )}
-            <strong className="font-medium text-[#0F172A]">
-              {pick('Sintetizar', 'Synthesize')}
-            </strong>
-            {pick(
-              ' para verificar se surgiram elementos novos ou modificações na Tétrade.',
-              ' to check whether new elements or modifications emerged in the Tetrad.'
-            )}
-          </p>
-        )}
-
-        {modifiedItems.length > 0 && (
-          <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-md">
-            {modifiedItems.map((item) => (
-              <div key={item.id} className="p-4 flex flex-col gap-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <span className="font-semibold text-[#0F172A]">{item.label}</span>
-                    <span className="text-xs text-[#64748B]" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className="text-xs text-[#475569]">
-                      {TETRAD_QUADRANT_META[item.quadrant].title}
-                    </span>
-                    <span className="text-xs text-[#64748B]" aria-hidden="true">
-                      ·
-                    </span>
-                    <span className={`text-xs font-medium ${statusMetaMap[item.status].color}`}>
-                      {statusMetaMap[item.status].text}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onToggleAcceptItem(item.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                      item.accepted
-                        ? 'text-[#15803D] border-[#BBF7D0] bg-[#F0FDF4]'
-                        : 'text-[#64748B] border-[#CBD5E1] bg-white'
-                    }`}
-                  >
-                    {item.accepted ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
-                    {item.accepted
-                      ? pick('Incluído na Exportação', 'Included in Export')
-                      : pick('Descartado', 'Excluded')}
-                  </button>
-                </div>
-
-                {item.changeExplanation && (
-                  <p className="text-xs leading-relaxed text-[#334155]">{item.changeExplanation}</p>
-                )}
-
-                {item.supportingArticleIds.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#475569]">
-                    <span className="font-medium text-[#0F172A]">
-                      {pick('Evidências:', 'Evidence:')}
-                    </span>
-                    {item.supportingArticleIds.map((artId) => {
-                      const art = articleMap.get(artId);
-                      return (
-                        <button
-                          key={artId}
-                          type="button"
-                          onClick={() => onInspectArticle(artId)}
-                          className="font-mono text-[#1D4ED8] hover:underline"
-                        >
-                          [{artId}]{' '}
-                          {art ? `${art.title.slice(0, 48)}${art.title.length > 48 ? '...' : ''}` : ''}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            ))}
+      {/* Clean-Slate Empty State Callout */}
+      {isEmpty && (
+        <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              {pick('Tétrade limpa pronta para o seu tema de pesquisa', 'Clean-slate Tetrad ready for your research topic')}
+            </h2>
+            <p className="text-sm text-[#475569] leading-relaxed">
+              {eligibleCount > 0
+                ? pick(
+                    `Você já tem ${eligibleCount} artigo(s) com conteúdo ou validação neste projeto. Clique em "Gerar Tétrade Inicial" para a IA propor os 4 quadrantes e a Tabela Sintetizada em inglês acadêmico, ou adicione o primeiro item manualmente.`,
+                    `You have ${eligibleCount} article(s) with content or validation in this project. Click "Generate Initial Tetrad" to synthesize all 4 quadrants and the Synthesized Table in academic English, or add your first item manually.`
+                  )
+                : pick(
+                    'Importe e valide artigos na aba Artigos & Validador para gerar a Tétrade automaticamente com IA, ou clique em "Adicionar" em qualquer quadrante abaixo para começar manualmente.',
+                    'Import and validate articles in Articles & Validator to synthesize the Tetrad automatically with AI, or click "Add" on any quadrant below to start manually.'
+                  )}
+            </p>
           </div>
-        )}
-      </section>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={isSynthesizing || eligibleCount === 0}
+              onClick={onRunSynthesis}
+              className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 whitespace-nowrap"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {pick('Gerar Síntese Inicial', 'Generate Initial Synthesis')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAddingQuadrant('enhances');
+                setNewLabel('');
+                setNewCategory('');
+                setNewExplanation('');
+              }}
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {pick('Adicionar Manualmente', 'Add Manually')}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Explanation of Tetrad Modifications */}
+      {(!isEmpty || changeSummary) && (
+        <section className="bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E2E8F0]">
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              {pick('Resumo da Síntese na Tétrade', 'Tetrad Synthesis Summary')}
+            </h2>
+            {lastSynthesizedAt && (
+              <span className="text-xs font-mono tabular-nums text-[#64748B]">
+                {pick('Última síntese:', 'Last synthesis:')}{' '}
+                {new Date(lastSynthesizedAt).toLocaleString(isEn ? 'en-US' : 'pt-BR')}
+              </span>
+            )}
+          </div>
+
+          {changeSummary ? (
+            <p className="text-sm leading-relaxed text-[#334155]">{changeSummary}</p>
+          ) : (
+            <p className="text-sm text-[#64748B]">
+              {pick(
+                'Clique em Atualizar para cruzar os artigos validados/analisados e consolidar novos pontos e justificativas em inglês acadêmico.',
+                'Click Update to cross-reference validated/analyzed articles and consolidate new points and rationales in academic English.'
+              )}
+            </p>
+          )}
+
+          {modifiedItems.length > 0 && (
+            <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-md">
+              {modifiedItems.map((item) => (
+                <div key={item.id} className="p-4 flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="font-semibold text-[#0F172A]">{item.label}</span>
+                      <span className="text-xs text-[#64748B]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="text-xs text-[#475569]">
+                        {TETRAD_QUADRANT_META[item.quadrant].title}
+                      </span>
+                      <span className="text-xs text-[#64748B]" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className={`text-xs font-medium ${statusMetaMap[item.status].color}`}>
+                        {statusMetaMap[item.status].text}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => onToggleAcceptItem(item.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                        item.accepted
+                          ? 'text-[#15803D] border-[#BBF7D0] bg-[#F0FDF4]'
+                          : 'text-[#64748B] border-[#CBD5E1] bg-white'
+                      }`}
+                    >
+                      {item.accepted ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
+                      {item.accepted
+                        ? pick('Incluído na Exportação', 'Included in Export')
+                        : pick('Descartado', 'Excluded')}
+                    </button>
+                  </div>
+
+                  {item.changeExplanation && (
+                    <p className="text-xs leading-relaxed text-[#334155]">{item.changeExplanation}</p>
+                  )}
+
+                  {item.supportingArticleIds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#475569]">
+                      <span className="font-medium text-[#0F172A]">
+                        {pick('Evidências:', 'Evidence:')}
+                      </span>
+                      {item.supportingArticleIds.map((artId) => {
+                        const art = articleMap.get(artId);
+                        return (
+                          <button
+                            key={artId}
+                            type="button"
+                            onClick={() => onInspectArticle(artId)}
+                            className="font-mono text-[#1D4ED8] hover:underline"
+                          >
+                            [{artId}]{' '}
+                            {art ? `${art.title.slice(0, 48)}${art.title.length > 48 ? '...' : ''}` : ''}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Symmetrical 2x2 Tetrad Matrix */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
@@ -277,7 +347,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
           const quadrantItems = tetrad.filter((it) => it.quadrant === quadrant && filterItem(it));
           const categories =
             quadrant === 'enhances'
-              ? Array.from(new Set(quadrantItems.map((it) => it.category || 'Other')))
+              ? Array.from(new Set(quadrantItems.map((it) => it.category || 'General')))
               : [];
 
           return (
@@ -317,8 +387,8 @@ export const TetradView: React.FC<TetradViewProps> = ({
                       value={newLabel}
                       onChange={(e) => setNewLabel(e.target.value)}
                       placeholder={pick(
-                        'Nome do novo item em inglês (ex.: Autonomous multi-agent workflows)',
-                        'New item label in English (e.g., Autonomous multi-agent workflows)'
+                        'Nome do item em inglês acadêmico...',
+                        'Item label in academic English...'
                       )}
                       className="h-9 px-3 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
                     />
@@ -328,8 +398,8 @@ export const TetradView: React.FC<TetradViewProps> = ({
                         value={newCategory}
                         onChange={(e) => setNewCategory(e.target.value)}
                         placeholder={pick(
-                          'Categoria (ex.: Implementation, Agentic SDLC)',
-                          'Category (e.g., Implementation, Agentic SDLC)'
+                          'Categoria / Dimensão (opcional)',
+                          'Category / Dimension (optional)'
                         )}
                         className="h-9 px-3 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
                       />
@@ -340,8 +410,8 @@ export const TetradView: React.FC<TetradViewProps> = ({
                     value={newExplanation}
                     onChange={(e) => setNewExplanation(e.target.value)}
                     placeholder={pick(
-                      'Explicação em inglês do que modificou na Tétrade...',
-                      'Explanation in English of what changed in the Tetrad...'
+                      'Justificativa ou evidência sintetizada em inglês...',
+                      'Synthesized rationale or evidence in English...'
                     )}
                     className="w-full h-9 px-3 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
                   />
@@ -366,10 +436,15 @@ export const TetradView: React.FC<TetradViewProps> = ({
               <div className="p-5 flex-1">
                 {quadrantItems.length === 0 ? (
                   <p className="text-xs text-[#64748B]">
-                    {pick(
-                      'Nenhum item neste quadrante para o filtro selecionado.',
-                      'No items in this quadrant match the selected filter.'
-                    )}
+                    {isEmpty
+                      ? pick(
+                          'Nenhum item cadastrado neste quadrante ainda.',
+                          'No items in this quadrant yet.'
+                        )
+                      : pick(
+                          'Nenhum item neste quadrante para o filtro selecionado.',
+                          'No items in this quadrant match the selected filter.'
+                        )}
                   </p>
                 ) : quadrant === 'enhances' ? (
                   <div className="space-y-5">
@@ -380,7 +455,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
                         </h4>
                         <ul className="mt-2 divide-y divide-[#F1F5F9]">
                           {quadrantItems
-                            .filter((it) => (it.category || 'Other') === cat)
+                            .filter((it) => (it.category || 'General') === cat)
                             .map((item) => (
                               <TetradRow
                                 key={item.id}
@@ -388,6 +463,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
                                 statusMeta={statusMetaMap[item.status]}
                                 onToggleAccept={() => onToggleAcceptItem(item.id)}
                                 onRename={(label) => onUpdateItem(item.id, { label })}
+                                onDelete={onDeleteItem ? () => onDeleteItem(item.id) : undefined}
                                 onInspectArticle={onInspectArticle}
                               />
                             ))}
@@ -404,6 +480,7 @@ export const TetradView: React.FC<TetradViewProps> = ({
                         statusMeta={statusMetaMap[item.status]}
                         onToggleAccept={() => onToggleAcceptItem(item.id)}
                         onRename={(label) => onUpdateItem(item.id, { label })}
+                        onDelete={onDeleteItem ? () => onDeleteItem(item.id) : undefined}
                         onInspectArticle={onInspectArticle}
                       />
                     ))}
@@ -423,6 +500,7 @@ interface TetradRowProps {
   statusMeta: { text: string; color: string };
   onToggleAccept: () => void;
   onRename: (label: string) => void;
+  onDelete?: () => void;
   onInspectArticle: (articleId: string) => void;
 }
 
@@ -431,6 +509,7 @@ const TetradRow: React.FC<TetradRowProps> = ({
   statusMeta,
   onToggleAccept,
   onRename,
+  onDelete,
   onInspectArticle,
 }) => {
   const { pick } = useI18n();
@@ -502,12 +581,22 @@ const TetradRow: React.FC<TetradRowProps> = ({
               {item.accepted ? pick('Ocultar', 'Hide') : pick('Restaurar', 'Restore')}
             </button>
           )}
+          {onDelete && !editing && (
+            <button
+              type="button"
+              onClick={onDelete}
+              aria-label={pick('Remover item', 'Remove item')}
+              className="text-[#94A3B8] hover:text-[#B91C1C]"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
       {item.supportingArticleIds.length > 0 && (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#475569]">
-          <span>{pick('Novas citações:', 'New citations:')}</span>
+          <span>{pick('Citações:', 'Citations:')}</span>
           {item.supportingArticleIds.map((id) => (
             <button
               key={id}
