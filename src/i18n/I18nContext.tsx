@@ -8,7 +8,7 @@ import type {
   ValidationVerdict,
 } from '../types';
 
-const UI_LANG_STORAGE_KEY = 'sinteze_sdlc_ui_lang_v1';
+const UI_LANG_STORAGE_KEY = 'papyr_ui_lang_v2';
 
 interface I18nContextValue {
   lang: UiLanguage;
@@ -17,11 +17,27 @@ interface I18nContextValue {
   pick: <T>(pt: T, en: T) => T;
 }
 
+function detectBrowserLanguage(): UiLanguage {
+  if (typeof navigator === 'undefined') return 'en';
+  const primary = (
+    navigator.language ||
+    (Array.isArray(navigator.languages) && navigator.languages[0]) ||
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  if (primary === 'pt' || primary.startsWith('pt-') || primary.startsWith('pt_')) {
+    return 'pt';
+  }
+  return 'en';
+}
+
 const I18nContext = createContext<I18nContextValue>({
-  lang: 'pt',
+  lang: detectBrowserLanguage(),
   setLang: () => {},
-  isEn: false,
-  pick: (pt) => pt,
+  isEn: detectBrowserLanguage() === 'en',
+  pick: (pt, en) => (detectBrowserLanguage() === 'en' ? en : pt),
 });
 
 function loadInitialLang(): UiLanguage {
@@ -31,7 +47,7 @@ function loadInitialLang(): UiLanguage {
   } catch {
     // Ignore storage access errors
   }
-  return 'pt';
+  return detectBrowserLanguage();
 }
 
 export function I18nProvider({ children }: { children: React.ReactNode }) {
@@ -45,6 +61,21 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       // Ignore storage access errors
     }
   };
+
+  useEffect(() => {
+    const handleLanguageChange = () => {
+      try {
+        const saved = localStorage.getItem(UI_LANG_STORAGE_KEY);
+        if (saved !== 'en' && saved !== 'pt') {
+          setLangState(detectBrowserLanguage());
+        }
+      } catch {
+        setLangState(detectBrowserLanguage());
+      }
+    };
+    window.addEventListener('languagechange', handleLanguageChange);
+    return () => window.removeEventListener('languagechange', handleLanguageChange);
+  }, []);
 
   useEffect(() => {
     document.documentElement.lang = lang === 'en' ? 'en' : 'pt-BR';
@@ -65,16 +96,18 @@ export function useI18n() {
 }
 
 /**
- * The 6 article sections in the Question Validator remain strictly in English
+ * The 8 article sections in the Unified Validator remain strictly in English
  * in both PT and EN interface modes per user preference.
  */
 export const INVARIANT_SECTION_LABELS: Record<ValidationFieldKey, string> = {
   title: 'Title',
   abstract: 'Abstract',
   keywords: 'Keywords',
+  introduction: 'Introduction',
+  methodology: 'Methodology',
+  results: 'Results',
   resume: 'Resume',
   conclusion: 'Conclusion',
-  methodology: 'Methodology',
 };
 
 export function formatEvidenceSectionLabel(
@@ -96,6 +129,15 @@ export function formatVerdictLabel(verdict: ValidationVerdict, lang: UiLanguage)
   return lang === 'en' ? 'No' : 'Não';
 }
 
+export function formatCoherenceStatusLabel(
+  status: 'coherent' | 'partial' | 'incoherent',
+  lang: UiLanguage
+): string {
+  if (status === 'coherent') return lang === 'en' ? 'Coherent' : 'Coerente';
+  if (status === 'partial') return lang === 'en' ? 'Partial' : 'Parcial';
+  return lang === 'en' ? 'Incoherent' : 'Incoerente';
+}
+
 export function formatScopeLabel(scope: DiscussionScope, lang: UiLanguage): string {
   if (scope === 'broader_discussion') return 'Broader Discussion';
   if (scope === 'single_task') return 'Single Statements / Tasks';
@@ -106,6 +148,10 @@ export function formatScrapeStatusLabel(status: ScrapeStatus, lang: UiLanguage):
   switch (status) {
     case 'pending':
       return lang === 'en' ? 'Pending' : 'Pendente';
+    case 'downloading':
+      return lang === 'en' ? 'Downloading...' : 'Baixando...';
+    case 'downloaded':
+      return lang === 'en' ? 'Raw Saved (Untreated)' : 'Bruto Salvo (Não Tratado)';
     case 'uploading_pdf':
       return lang === 'en' ? 'Reading PDF...' : 'Lendo PDF...';
     case 'scraping':

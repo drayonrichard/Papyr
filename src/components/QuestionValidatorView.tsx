@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Play,
   Square,
@@ -14,45 +14,75 @@ import {
   AlertTriangle,
   Eye,
   RefreshCw,
-  Upload,
-  SlidersHorizontal,
+  ShieldCheck,
+  Award,
+  Sparkles,
+  ArrowUpDown,
+  Shuffle,
+  Check,
+  ClipboardCheck,
+  Loader2,
+  ListChecks,
 } from 'lucide-react';
 import type {
   ArticleRecord,
   BatchConcurrency,
+  CoherenceCriterion,
   GeminiModelId,
+  ProjectTemplateKind,
+  ScoringWeights,
   ValidationFieldKey,
   ValidationQuestion,
   ValidationVerdict,
 } from '../types';
 import {
   computeValidationSignature,
+  createDefaultCoherenceCriteria,
   createDefaultValidationQuestions,
+  DEFAULT_SCORING_WEIGHTS,
   getEffectiveQuestionFields,
   VALIDATION_FIELD_OPTIONS,
 } from '../data/validationDefaults';
 import {
+  formatCoherenceStatusLabel,
   formatEvidenceSectionLabel,
   formatVerdictLabel,
   INVARIANT_SECTION_LABELS,
   useI18n,
 } from '../i18n/I18nContext';
+import { isStructuredTetradTemplate } from '../utils/projectDb';
 
 interface QuestionValidatorViewProps {
+  projectTemplateKind: ProjectTemplateKind;
   articles: ArticleRecord[];
   sourceLabel: string;
+  researchTopic?: string;
+  researchObjective?: string;
+  onChangeResearchContext?: (patch: { researchTopic?: string; researchObjective?: string }) => void;
   selectedModel: GeminiModelId;
   allowModelFallback: boolean;
   batchConcurrency: BatchConcurrency;
   onChangeModel: (model: GeminiModelId) => void;
   onChangeAllowFallback: (allow: boolean) => void;
   onChangeBatchConcurrency: (concurrency: BatchConcurrency) => void;
+  isSynthesizing?: boolean;
+  onGenerateSample?: (percentage: number) => void;
+  onRunSynthesis?: () => void;
+  onOpenSynthesisStudio?: () => void;
+  onGoToDownload?: () => void;
+  onOpenRawViewer?: (article: ArticleRecord) => void;
   questions: ValidationQuestion[];
+  coherenceCriteria: CoherenceCriterion[];
+  scoringWeights: ScoringWeights;
   defaultFields: ValidationFieldKey[];
   autoScrape: boolean;
   onChangeQuestions: (next: ValidationQuestion[]) => void;
+  onChangeCoherenceCriteria: (next: CoherenceCriterion[]) => void;
+  onChangeScoringWeights: (next: ScoringWeights) => void;
   onChangeDefaultFields: (next: ValidationFieldKey[]) => void;
   onChangeAutoScrape: (next: boolean) => void;
+  isEnrichingCitations?: boolean;
+  onEnrichCitations?: () => void;
   isValidatingBatch: boolean;
   validationProgress: {
     done: number;
@@ -62,19 +92,24 @@ interface QuestionValidatorViewProps {
     downgradedToSingle: boolean;
     effectiveConcurrency: BatchConcurrency;
   };
-  manualPdfStatus: {
-    active: number;
-    queued: number;
-    downgradedToSingle: boolean;
-  };
   onStartValidationBatch: (ids: string[]) => void;
   onStopValidationBatch: () => void;
   onValidateSingle: (article: ArticleRecord) => void;
-  onUploadManualPdf: (article: ArticleRecord, file: File) => void;
   onSelectArticle: (id: string) => void;
 }
 
-type OutcomeFilter = 'all' | 'all_yes' | 'has_partial' | 'has_no' | 'outdated' | 'unvalidated';
+type OutcomeFilter =
+  | 'all'
+  | 'all_yes'
+  | 'coherent'
+  | 'has_partial'
+  | 'has_no'
+  | 'sample'
+  | 'outdated'
+  | 'unvalidated';
+
+type ConfigTab = 'questions' | 'coherence' | 'scoring';
+type ValidatorSort = 'row' | 'score_desc' | 'citations_desc';
 
 const VERDICT_STYLE: Record<
   ValidationVerdict,
@@ -90,71 +125,105 @@ function getAvailableArticleFields(article: ArticleRecord): ValidationFieldKey[]
   if (article.title.trim()) fields.push('title');
   if (article.abstract.trim()) fields.push('abstract');
   if (article.keywords.trim()) fields.push('keywords');
+  if ((article.introductionText || '').trim()) fields.push('introduction');
+  if ((article.methodologyText || '').trim()) fields.push('methodology');
+  if ((article.resultsText || '').trim()) fields.push('results');
   if ((article.resumeText || article.analysis?.summary || '').trim()) fields.push('resume');
   if (article.conclusionText.trim()) fields.push('conclusion');
-  if ((article.methodologyText || '').trim()) fields.push('methodology');
   return fields;
 }
 
 export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
+  projectTemplateKind,
   articles,
   sourceLabel,
+  researchTopic = '',
+  researchObjective = '',
+  onChangeResearchContext,
   selectedModel,
   allowModelFallback,
   batchConcurrency,
   onChangeModel,
   onChangeAllowFallback,
   onChangeBatchConcurrency,
+  isSynthesizing = false,
+  onGenerateSample,
+  onRunSynthesis,
+  onOpenSynthesisStudio,
+  onGoToDownload,
+  onOpenRawViewer,
   questions,
+  coherenceCriteria,
+  scoringWeights,
   defaultFields,
   autoScrape,
   onChangeQuestions,
+  onChangeCoherenceCriteria,
+  onChangeScoringWeights,
   onChangeDefaultFields,
   onChangeAutoScrape,
+  isEnrichingCitations = false,
+  onEnrichCitations,
   isValidatingBatch,
   validationProgress,
-  manualPdfStatus,
   onStartValidationBatch,
   onStopValidationBatch,
   onValidateSingle,
-  onUploadManualPdf,
   onSelectArticle,
 }) => {
   const { lang, pick } = useI18n();
   const [configExpanded, setConfigExpanded] = useState(true);
+  const [configTab, setConfigTab] = useState<ConfigTab>('questions');
   const [expandedOverrideIds, setExpandedOverrideIds] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>('all');
+  const [sortMode, setSortMode] = useState<ValidatorSort>('score_desc');
   const [questionFilterId, setQuestionFilterId] = useState<string>('all');
   const [questionVerdictFilter, setQuestionVerdictFilter] = useState<'all' | ValidationVerdict>('all');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-
-  const rowPdfInputRef = useRef<HTMLInputElement>(null);
-  const pdfTargetArticleRef = useRef<ArticleRecord | null>(null);
 
   const activeQuestions = useMemo(
     () => questions.filter((q) => q.enabled && q.text.trim().length > 0),
     [questions]
   );
 
-  const currentSignature = useMemo(
-    () => computeValidationSignature(questions, defaultFields),
-    [questions, defaultFields]
+  const activeCriteria = useMemo(
+    () => coherenceCriteria.filter((c) => c.enabled && c.label.trim().length > 0),
+    [coherenceCriteria]
   );
 
-  const handleTriggerRowPdf = (article: ArticleRecord) => {
-    pdfTargetArticleRef.current = article;
-    rowPdfInputRef.current?.click();
+  const currentSignature = useMemo(
+    () => computeValidationSignature(questions, defaultFields, coherenceCriteria),
+    [questions, defaultFields, coherenceCriteria]
+  );
+
+  const handleSelectPageTab = (tab: ConfigTab) => {
+    setConfigTab(tab);
+    setConfigExpanded(true);
   };
 
-  const handleRowPdfSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    const target = pdfTargetArticleRef.current;
-    e.target.value = '';
-    pdfTargetArticleRef.current = null;
-    if (file && target) {
-      onUploadManualPdf(target, file);
-    }
+  const handleAddCriterion = () => {
+    const nextNum = coherenceCriteria.length + 1;
+    onChangeCoherenceCriteria([
+      ...coherenceCriteria,
+      {
+        id: `coh-custom-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        code: `C${nextNum}`,
+        label: '',
+        description: '',
+        enabled: true,
+      },
+    ]);
+  };
+
+  const handleUpdateCriterion = (id: string, patch: Partial<CoherenceCriterion>) => {
+    onChangeCoherenceCriteria(
+      coherenceCriteria.map((c) => (c.id === id ? { ...c, ...patch } : c))
+    );
+  };
+
+  const handleRemoveCriterion = (id: string) => {
+    onChangeCoherenceCriteria(coherenceCriteria.filter((c) => c.id !== id));
   };
 
   const toggleDefaultField = (key: ValidationFieldKey) => {
@@ -219,14 +288,27 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
 
   const stats = useMemo(() => {
     let validated = 0;
+    let analyzed = 0;
     let allYes = 0;
+    let coherentCount = 0;
     let hasPartial = 0;
     let hasNo = 0;
     let outdated = 0;
     let unvalidated = 0;
     let errors = 0;
+    let scoreSum = 0;
+    let scoredCount = 0;
+    let sampled = 0;
+    let verified = 0;
 
     for (const a of articles) {
+      if (a.analysis) analyzed++;
+      if (a.inSample) sampled++;
+      if (a.manuallyVerified) verified++;
+      if (a.scoreBreakdown) {
+        scoreSum += a.scoreBreakdown.totalScore;
+        scoredCount++;
+      }
       const v = a.questionValidation;
       if (!v || v.status === 'idle') {
         unvalidated++;
@@ -242,6 +324,9 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
         if (v.questionsSignature !== currentSignature) {
           outdated++;
         }
+        if (v.coherence?.overallStatus === 'coherent') {
+          coherentCount++;
+        }
         const answers = v.answers || [];
         if (answers.length > 0) {
           if (answers.every((ans) => ans.verdict === 'yes')) allYes++;
@@ -254,18 +339,23 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
     return {
       total: articles.length,
       validated,
+      analyzed,
       allYes,
+      coherentCount,
       hasPartial,
       hasNo,
       outdated,
       unvalidated,
       errors,
+      sampled,
+      verified,
+      avgScore: scoredCount > 0 ? Math.round(scoreSum / scoredCount) : null,
     };
   }, [articles, currentSignature]);
 
   const filteredArticles = useMemo(() => {
     const qLower = search.trim().toLowerCase();
-    return articles.filter((a) => {
+    const list = articles.filter((a) => {
       const v = a.questionValidation;
       const isCompleted = v?.status === 'completed';
       const answers = v?.answers || [];
@@ -275,10 +365,14 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
         if (!isCompleted || answers.length === 0 || !answers.every((ans) => ans.verdict === 'yes')) {
           return false;
         }
+      } else if (outcomeFilter === 'coherent') {
+        if (!isCompleted || v?.coherence?.overallStatus !== 'coherent') return false;
       } else if (outcomeFilter === 'has_partial') {
         if (!isCompleted || !answers.some((ans) => ans.verdict === 'partial')) return false;
       } else if (outcomeFilter === 'has_no') {
         if (!isCompleted || !answers.some((ans) => ans.verdict === 'no')) return false;
+      } else if (outcomeFilter === 'sample') {
+        if (!a.inSample) return false;
       } else if (outcomeFilter === 'outdated') {
         if (!isOutdated) return false;
       } else if (outcomeFilter === 'unvalidated') {
@@ -295,6 +389,7 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
         a.title.toLowerCase().includes(qLower) ||
         a.authors.toLowerCase().includes(qLower) ||
         a.venue.toLowerCase().includes(qLower) ||
+        (v?.coherence?.overallSummary || '').toLowerCase().includes(qLower) ||
         answers.some(
           (ans) =>
             ans.justification.toLowerCase().includes(qLower) ||
@@ -302,7 +397,25 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
         )
       );
     });
-  }, [articles, outcomeFilter, questionFilterId, questionVerdictFilter, search, currentSignature]);
+
+    const sorted = [...list];
+    if (sortMode === 'score_desc') {
+      sorted.sort((a, b) => (b.scoreBreakdown?.totalScore ?? -1) - (a.scoreBreakdown?.totalScore ?? -1));
+    } else if (sortMode === 'citations_desc') {
+      sorted.sort((a, b) => (b.citationCount ?? -1) - (a.citationCount ?? -1));
+    } else {
+      sorted.sort((a, b) => a.rowIndex - b.rowIndex);
+    }
+    return sorted;
+  }, [
+    articles,
+    outcomeFilter,
+    questionFilterId,
+    questionVerdictFilter,
+    search,
+    currentSignature,
+    sortMode,
+  ]);
 
   const allVisibleSelected =
     filteredArticles.length > 0 && filteredArticles.every((a) => selectedIds.has(a.id));
@@ -325,7 +438,7 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
   };
 
   const handleRunBatchClick = () => {
-    if (activeQuestions.length === 0) return;
+    if (activeQuestions.length === 0 && activeCriteria.length === 0) return;
     if (selectedIds.size > 0) {
       onStartValidationBatch(Array.from(selectedIds));
       return;
@@ -341,46 +454,98 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
     onStartValidationBatch(targetIds.length > 0 ? targetIds : articles.map((a) => a.id));
   };
 
-  const needsFullTextSelection = useMemo(() => {
-    const checkList = (fields: ValidationFieldKey[]) =>
-      fields.length === 0 ||
-      fields.includes('resume') ||
-      fields.includes('conclusion') ||
-      fields.includes('methodology');
-    if (checkList(defaultFields)) return true;
-    return activeQuestions.some((q) => checkList(getEffectiveQuestionFields(q, defaultFields)));
-  }, [defaultFields, activeQuestions]);
-
   const pendingOrOutdatedCount = stats.unvalidated + stats.outdated;
+
+  const canDrawSample = stats.validated > 0 || stats.analyzed > 0;
 
   return (
     <div className="space-y-5">
-      {/* Shared hidden file picker for instant per-row PDF upload */}
-      <input
-        ref={rowPdfInputRef}
-        type="file"
-        accept="application/pdf,.pdf"
-        className="hidden"
-        onChange={handleRowPdfSelected}
-      />
-
-      {/* Header + Primary Validation Actions */}
+      {/* Header + Primary Validation, Sampling & Synthesis Actions */}
       <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-[#0F172A]">
-            {pick('Validador Genérico de Perguntas', 'Generic Question Validator')}
+            {pick('Inspecionar, Validar & Pontuar', 'Inspect, Validate & Score')}
           </h1>
           <p className="mt-1 text-xs text-[#475569]">
             {pick('Origem:', 'Source:')}{' '}
             <span className="font-medium text-[#0F172A]">{sourceLabel}</span> ·{' '}
             {pick(
-              'Avalia artigos importados sob perguntas customizadas em inglês (Sim / Parcial / Não + justificativa + trecho citado) sem alterar a Tétrade e Tabela',
-              'Evaluates imported articles against custom research questions in English (Yes / Partial / No + justification + cited excerpt) independently of the Tetrad & Table'
+              'Configure perguntas, coerência científica e pesos nas abas abaixo e inspecione ou valide os artigos diretamente na tabela.',
+              'Configure questions, scientific coherence, and scoring weights in the tabs below, and inspect or validate articles directly in the table.'
             )}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          {onEnrichCitations && (
+            <button
+              type="button"
+              disabled={isEnrichingCitations || articles.length === 0}
+              onClick={onEnrichCitations}
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Sparkles
+                className={`w-3.5 h-3.5 text-[#1D4ED8] ${isEnrichingCitations ? 'animate-spin' : ''}`}
+              />
+              {isEnrichingCitations
+                ? pick('Buscando Citações...', 'Fetching Citations...')
+                : pick('Atualizar Citações', 'Enrich Citations')}
+            </button>
+          )}
+
+          {onGenerateSample && (
+            <button
+              type="button"
+              disabled={isValidatingBatch || !canDrawSample}
+              onClick={() => onGenerateSample(20)}
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Shuffle className="w-3.5 h-3.5 text-[#475569]" />
+              {pick('Sortear Amostra (20%)', 'Draw Sample (20%)')}
+            </button>
+          )}
+
+          {isStructuredTetradTemplate(projectTemplateKind)
+            ? onRunSynthesis && (
+                <button
+                  type="button"
+                  disabled={isValidatingBatch || isSynthesizing || !canDrawSample}
+                  onClick={onRunSynthesis}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  {isSynthesizing ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {isSynthesizing
+                    ? pick('Sintetizando...', 'Synthesizing...')
+                    : pick('Atualizar Tétrade e Tabela', 'Update Tetrad & Table')}
+                </button>
+              )
+            : onOpenSynthesisStudio && (
+                <button
+                  type="button"
+                  disabled={isValidatingBatch || !canDrawSample}
+                  aria-disabled={isValidatingBatch || !canDrawSample}
+                  title={
+                    !canDrawSample
+                      ? pick(
+                          'Valide pelo menos 1 artigo para liberar o Estúdio de Síntese.',
+                          'Validate at least 1 article to unlock the Synthesis Studio.'
+                        )
+                      : undefined
+                  }
+                  onClick={() => {
+                    if (canDrawSample && !isValidatingBatch) onOpenSynthesisStudio();
+                  }}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {pick('Abrir Estúdio de Síntese', 'Open Synthesis Studio')}
+                </button>
+              )}
+
           {isValidatingBatch ? (
             <button
               type="button"
@@ -394,7 +559,10 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
           ) : (
             <button
               type="button"
-              disabled={activeQuestions.length === 0 || articles.length === 0}
+              disabled={
+                (activeQuestions.length === 0 && activeCriteria.length === 0) ||
+                articles.length === 0
+              }
               onClick={handleRunBatchClick}
               className="inline-flex items-center gap-2 h-9 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
@@ -412,25 +580,6 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                 : pick('Revalidar Todos', 'Revalidate All')}
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => setConfigExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] transition-colors whitespace-nowrap shrink-0"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 text-[#475569]" />
-            {configExpanded
-              ? pick('Recolher Perguntas', 'Hide Questions')
-              : pick(
-                  `Configurar Perguntas (${activeQuestions.length})`,
-                  `Configure Questions (${activeQuestions.length})`
-                )}
-            {configExpanded ? (
-              <ChevronUp className="w-3.5 h-3.5 text-[#64748B]" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5 text-[#64748B]" />
-            )}
-          </button>
         </div>
       </div>
 
@@ -448,18 +597,26 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               onChange={(e) => onChangeModel(e.target.value as GeminiModelId)}
               className="h-8 px-2.5 text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8] disabled:opacity-60"
             >
-              <option value="gemini-4-hydrogen">
-                {pick(
-                  'Gemini 4 Hydrogen — Padrão (mais profundo)',
-                  'Gemini 4 Hydrogen — Default (deeper analysis)'
-                )}
-              </option>
-              <option value="gemini-3.1-flash-lite">
-                {pick(
-                  'Gemini 3.1 Flash Lite — Rápido (alta disponibilidade contra 503)',
-                  'Gemini 3.1 Flash Lite — Fast (high availability against 503)'
-                )}
-              </option>
+              <optgroup label="Gemini">
+                <option value="gemini-4-neon">
+                  {pick('Gemini 4 Neon', 'Gemini 4 Neon')}
+                </option>
+                <option value="gemini-4-hydrogen">
+                  {pick('Gemini 4 Hydrogen (Padrão)', 'Gemini 4 Hydrogen (Default)')}
+                </option>
+                <option value="gemini-4-argon">
+                  {pick('Gemini 4 Argon', 'Gemini 4 Argon')}
+                </option>
+                <option value="gemini-3.5-flash-lite">
+                  {pick('Gemini 3.5 Flash Lite', 'Gemini 3.5 Flash Lite')}
+                </option>
+                <option value="gemini-flash-latest">
+                  {pick('Gemini Flash Latest', 'Gemini Flash Latest')}
+                </option>
+                <option value="gemini-flash-lite-latest">
+                  {pick('Gemini Flash-Lite Latest', 'Gemini Flash-Lite Latest')}
+                </option>
+              </optgroup>
             </select>
 
             <span className="hidden sm:inline text-[#CBD5E1]" aria-hidden="true">
@@ -517,11 +674,337 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
         </div>
       </div>
 
-      {/* Collapsible Question Builder & 0..6 Section Scope Selector */}
-      {configExpanded && (
-        <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
-          {/* Section Scope Picker (0 or many of Title, Abstract, Keywords, Resume, Conclusion, Methodology — ALWAYS IN ENGLISH) */}
-          <div className="p-5 space-y-3">
+      {/* Prominent Top-Level Page Tabs (Questions, Scientific Coherence, Scoring & Citations) */}
+      <section className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
+        <div className="border-b-2 border-[#E2E8F0] bg-[#FFFFFF] flex flex-wrap items-stretch justify-between gap-2 px-2 sm:px-3">
+          <div
+            role="tablist"
+            aria-label={pick('Critérios de validação e pontuação', 'Validation and scoring criteria')}
+            className="flex items-stretch overflow-x-auto"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={configTab === 'questions'}
+              onClick={() => handleSelectPageTab('questions')}
+              className={`inline-flex items-center gap-2.5 px-5 py-3.5 text-sm border-b-[3px] -mb-[2px] transition-colors whitespace-nowrap shrink-0 ${
+                configTab === 'questions'
+                  ? 'border-[#1D4ED8] bg-[#EFF6FF]/60 text-[#1D4ED8] font-semibold'
+                  : 'border-transparent text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC] font-medium'
+              }`}
+            >
+              <ListChecks className="w-4 h-4 shrink-0" />
+              <span>{pick('Perguntas & Seções', 'Questions & Sections')}</span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  configTab === 'questions' ? 'text-[#1D4ED8]' : 'text-[#64748B]'
+                }`}
+              >
+                ({activeQuestions.length})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={configTab === 'coherence'}
+              onClick={() => handleSelectPageTab('coherence')}
+              className={`inline-flex items-center gap-2.5 px-5 py-3.5 text-sm border-b-[3px] -mb-[2px] transition-colors whitespace-nowrap shrink-0 ${
+                configTab === 'coherence'
+                  ? 'border-[#1D4ED8] bg-[#EFF6FF]/60 text-[#1D4ED8] font-semibold'
+                  : 'border-transparent text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC] font-medium'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>{pick('Coerência Científica', 'Scientific Coherence')}</span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  configTab === 'coherence' ? 'text-[#1D4ED8]' : 'text-[#64748B]'
+                }`}
+              >
+                ({activeCriteria.length})
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={configTab === 'scoring'}
+              onClick={() => handleSelectPageTab('scoring')}
+              className={`inline-flex items-center gap-2.5 px-5 py-3.5 text-sm border-b-[3px] -mb-[2px] transition-colors whitespace-nowrap shrink-0 ${
+                configTab === 'scoring'
+                  ? 'border-[#1D4ED8] bg-[#EFF6FF]/60 text-[#1D4ED8] font-semibold'
+                  : 'border-transparent text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC] font-medium'
+              }`}
+            >
+              <Award className="w-4 h-4 shrink-0" />
+              <span>{pick('Pontuação & Citações', 'Scoring & Citations')}</span>
+              <span
+                className={`font-mono text-xs tabular-nums ${
+                  configTab === 'scoring' ? 'text-[#1D4ED8]' : 'text-[#64748B]'
+                }`}
+              >
+                {scoringWeights.questionsWeight}/{scoringWeights.coherenceWeight}/
+                {scoringWeights.citationsWeight}%
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center py-2 pr-1">
+            <button
+              type="button"
+              onClick={() => setConfigExpanded((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC] border border-[#E2E8F0] rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              {configExpanded
+                ? pick('Recolher painel', 'Collapse panel')
+                : pick('Expandir painel', 'Expand panel')}
+              {configExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5 text-[#64748B]" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-[#64748B]" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {configExpanded && (
+          <div className="divide-y divide-[#E2E8F0]">
+
+          {configTab === 'coherence' && (
+            <div className="p-5 space-y-4">
+              {onChangeResearchContext && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pb-4 border-b border-[#E2E8F0]">
+                  <div>
+                    <label className="block text-xs font-medium text-[#334155] mb-1">
+                      {pick('Tema / Escopo da Pesquisa Inicial', 'Initial Research Topic / Scope')}
+                    </label>
+                    <input
+                      type="text"
+                      value={researchTopic}
+                      onChange={(e) => onChangeResearchContext({ researchTopic: e.target.value })}
+                      placeholder={pick(
+                        'Ex.: GenAI copilots aplicados a desenvolvimento de software...',
+                        'e.g., GenAI copilots applied to software engineering...'
+                      )}
+                      className="w-full h-9 px-3 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#334155] mb-1">
+                      {pick('Objetivo Científico Esperado', 'Expected Scientific Objective')}
+                    </label>
+                    <input
+                      type="text"
+                      value={researchObjective}
+                      onChange={(e) =>
+                        onChangeResearchContext({ researchObjective: e.target.value })
+                      }
+                      placeholder={pick(
+                        'Ex.: Exigir explicação de como a ferramenta foi usada, dados empíricos e metodologia coerente...',
+                        'e.g., Require clear tool usage protocol, empirical data, and coherent methodology...'
+                      )}
+                      className="w-full h-9 px-3 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">
+                    {pick(
+                      `Critérios de Coerência Científica (${activeCriteria.length} ativos)`,
+                      `Scientific Coherence Criteria (${activeCriteria.length} active)`
+                    )}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#475569]">
+                    {pick(
+                      'Audita a interligação lógica do artigo inteiro (Introduction → Methodology → Results → Conclusion), validando como ferramentas/métodos foram usados e se há dados empíricos coerentes.',
+                      'Audits the logical chain across the entire paper (Introduction → Methodology → Results → Conclusion), verifying how tools/methods were applied and whether empirical data supports claims.'
+                    )}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={isValidatingBatch}
+                    onClick={() => onChangeCoherenceCriteria(createDefaultCoherenceCriteria())}
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {pick('Restaurar C1–C4', 'Reset C1–C4')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isValidatingBatch}
+                    onClick={handleAddCriterion}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE]"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    {pick('Novo Critério', 'Add Criterion')}
+                  </button>
+                </div>
+              </div>
+
+              <div className="divide-y divide-[#E2E8F0] border border-[#E2E8F0] rounded-md">
+                {coherenceCriteria.map((c) => (
+                  <div
+                    key={c.id}
+                    className={`p-3.5 flex flex-col md:flex-row md:items-start gap-2.5 ${
+                      c.enabled ? 'bg-white' : 'bg-[#F8FAFC] opacity-75'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 shrink-0 pt-1">
+                      <input
+                        type="checkbox"
+                        checked={c.enabled}
+                        disabled={isValidatingBatch}
+                        onChange={(e) => handleUpdateCriterion(c.id, { enabled: e.target.checked })}
+                        className="rounded border-[#CBD5E1] text-[#1D4ED8]"
+                      />
+                      <input
+                        type="text"
+                        value={c.code}
+                        disabled={isValidatingBatch}
+                        onChange={(e) =>
+                          handleUpdateCriterion(c.id, { code: e.target.value.slice(0, 8) })
+                        }
+                        className="w-14 h-8 px-2 text-xs font-mono font-semibold text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded"
+                      />
+                    </div>
+                    <div className="flex-1 space-y-2 min-w-0">
+                      <input
+                        type="text"
+                        value={c.label}
+                        disabled={isValidatingBatch}
+                        onChange={(e) => handleUpdateCriterion(c.id, { label: e.target.value })}
+                        placeholder={pick(
+                          'Nome da dimensão (ex.: Transparência de uso da ferramenta)...',
+                          'Dimension name (e.g., Tool usage transparency)...'
+                        )}
+                        className="w-full h-8 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded"
+                      />
+                      <input
+                        type="text"
+                        value={c.description}
+                        disabled={isValidatingBatch}
+                        onChange={(e) =>
+                          handleUpdateCriterion(c.id, { description: e.target.value })
+                        }
+                        placeholder={pick(
+                          'O que a IA deve verificar no texto completo para aprovar esta coerência...',
+                          'What the reviewer must verify in the full text to pass this coherence check...'
+                        )}
+                        className="w-full h-8 px-3 text-xs text-[#475569] bg-[#F8FAFC] border border-[#E2E8F0] rounded"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isValidatingBatch}
+                      onClick={() => handleRemoveCriterion(c.id)}
+                      className="h-8 w-8 inline-flex items-center justify-center text-[#64748B] hover:text-[#B91C1C] border border-[#CBD5E1] rounded hover:bg-[#FEF2F2] shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {configTab === 'scoring' && (
+            <div className="p-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-[#0F172A]">
+                    {pick(
+                      'Pesos da Pontuação Composta do Artigo (0–100)',
+                      'Composite Paper Score Weights (0–100)'
+                    )}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#475569]">
+                    {pick(
+                      'Combina aprovação nas perguntas, coerência científica e impacto de citações normalizado pelo ano de publicação. Recalcula instantaneamente para todos os artigos.',
+                      'Blends question verdicts, scientific coherence, and year-normalized citation impact. Recalculates live across all papers.'
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onChangeScoringWeights({ ...DEFAULT_SCORING_WEIGHTS })}
+                  className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#475569] border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  40 / 40 / 20
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                {(
+                  [
+                    {
+                      key: 'questionsWeight' as const,
+                      labelPt: 'Aderência às Perguntas',
+                      labelEn: 'Questions Fit',
+                      val: scoringWeights.questionsWeight,
+                    },
+                    {
+                      key: 'coherenceWeight' as const,
+                      labelPt: 'Coerência Científica',
+                      labelEn: 'Scientific Coherence',
+                      val: scoringWeights.coherenceWeight,
+                    },
+                    {
+                      key: 'citationsWeight' as const,
+                      labelPt: 'Impacto de Citações (Ano)',
+                      labelEn: 'Citation Impact (Year-Norm)',
+                      val: scoringWeights.citationsWeight,
+                    },
+                  ] as const
+                ).map((item) => (
+                  <div
+                    key={item.key}
+                    className="p-3.5 bg-[#F8FAFC] border border-[#E2E8F0] rounded-md space-y-2"
+                  >
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-[#0F172A]">
+                        {pick(item.labelPt, item.labelEn)}
+                      </span>
+                      <span className="font-mono font-semibold text-[#1D4ED8] tabular-nums">
+                        {item.val}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={item.val}
+                      onChange={(e) =>
+                        onChangeScoringWeights({
+                          ...scoringWeights,
+                          [item.key]: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-[#1D4ED8]"
+                    />
+                  </div>
+                ))}
+              </div>
+              <p className="text-[11px] text-[#64748B]">
+                {pick(
+                  'Os pesos são normalizados automaticamente para 100% entre os componentes disponíveis de cada artigo (se citações estiverem ausentes, clique em "Atualizar Citações" acima).',
+                  'Weights automatically normalize to 100% across available components per article (click "Enrich Citations" above to pull missing citation counts via OpenAlex).'
+                )}
+              </p>
+            </div>
+          )}
+
+          {/* Section Scope Picker (8 English sections — ALWAYS IN ENGLISH) */}
+          {configTab === 'questions' && (
+            <>
+              <div className="p-5 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-semibold text-[#0F172A]">
@@ -600,28 +1083,6 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                 );
               })}
             </div>
-
-            {needsFullTextSelection && (
-              <label className="inline-flex items-center gap-2 text-xs text-[#475569] cursor-pointer select-none pt-1">
-                <input
-                  type="checkbox"
-                  checked={autoScrape}
-                  disabled={isValidatingBatch}
-                  onChange={(e) => onChangeAutoScrape(e.target.checked)}
-                  className="rounded border-[#CBD5E1] text-[#1D4ED8] focus:ring-[#1D4ED8]"
-                />
-                <span>
-                  {pick(
-                    'Raspar automaticamente artigos ainda pendentes para obter ',
-                    'Automatically scrape pending articles to extract '
-                  )}
-                  <strong className="font-medium text-[#0F172A]">
-                    Resume, Conclusion &amp; Methodology
-                  </strong>
-                  {pick(' antes de validar', ' before validating')}
-                </span>
-              </label>
-            )}
           </div>
 
           {/* Dynamic Questions Editor (Q1, Q2, Qn...) */}
@@ -813,8 +1274,11 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               </div>
             )}
           </div>
-        </section>
-      )}
+            </>
+          )}
+          </div>
+        )}
+      </section>
 
       {/* Single-elevation 4-Column KPI Strip */}
       <div className="bg-white border border-[#E2E8F0] rounded-lg grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-[#E2E8F0]">
@@ -823,33 +1287,45 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
           <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#0F172A]">
             {stats.validated}
             <span className="text-sm font-normal text-[#64748B]"> / {stats.total}</span>
-          </p>
-        </div>
-        <div className="px-5 py-4">
-          <p className="text-xs text-[#475569]">
-            {pick('Aprovados em Todas (Sim)', 'Passed All (Yes)')}
-          </p>
-          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#15803D]">
-            {stats.allYes}
-          </p>
-        </div>
-        <div className="px-5 py-4">
-          <p className="text-xs text-[#475569]">
-            {pick('Com Resposta Parcial', 'With Partial Answer')}
-          </p>
-          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#B45309]">
-            {stats.hasPartial}
-          </p>
-        </div>
-        <div className="px-5 py-4">
-          <p className="text-xs text-[#475569]">
-            {pick('Com Não / Desatualizados', 'With No / Outdated')}
-          </p>
-          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#B91C1C]">
-            {stats.hasNo}
             {stats.outdated > 0 && (
               <span className="text-xs font-medium text-[#B45309] ml-2">
                 · {stats.outdated} {pick('desat.', 'outdated')}
+              </span>
+            )}
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-[#475569]">
+            {pick('Coerência Aprovada', 'Scientifically Coherent')}
+          </p>
+          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#15803D]">
+            {stats.coherentCount}
+            <span className="text-xs font-normal text-[#64748B] ml-1.5">
+              · {stats.allYes} {pick('todas Sim', 'all Yes')}
+            </span>
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-[#475569]">
+            {pick('Score Médio do Projeto', 'Average Paper Score')}
+          </p>
+          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#1D4ED8]">
+            {stats.avgScore !== null ? stats.avgScore : '—'}
+            {stats.avgScore !== null && (
+              <span className="text-sm font-normal text-[#64748B]"> / 100</span>
+            )}
+          </p>
+        </div>
+        <div className="px-5 py-4">
+          <p className="text-xs text-[#475569]">
+            {pick('Amostragem Verificada', 'Verified Sample')}
+          </p>
+          <p className="mt-1 text-2xl font-semibold font-mono tabular-nums text-[#0F172A]">
+            {stats.verified}
+            <span className="text-sm font-normal text-[#64748B]"> / {stats.sampled}</span>
+            {stats.hasNo > 0 && (
+              <span className="text-xs font-normal text-[#B91C1C] ml-2">
+                · {stats.hasNo} {pick('com Não', 'with No')}
               </span>
             )}
           </p>
@@ -896,28 +1372,6 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               </span>
             </div>
           )}
-        </div>
-      )}
-
-      {/* Background Manual PDF Queue Status Bar */}
-      {(manualPdfStatus.active > 0 || manualPdfStatus.queued > 0) && (
-        <div className="bg-white border border-[#BFDBFE] rounded-lg px-5 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
-          <p className="font-medium text-[#1D4ED8] tabular-nums">
-            {pick(
-              `PDFs manuais em segundo plano · ${manualPdfStatus.active} em andamento${
-                manualPdfStatus.queued > 0 ? ` · ${manualPdfStatus.queued} na fila` : ''
-              }`,
-              `Manual PDFs in background · ${manualPdfStatus.active} processing${
-                manualPdfStatus.queued > 0 ? ` · ${manualPdfStatus.queued} queued` : ''
-              }`
-            )}
-          </p>
-          <p className="text-[#475569]">
-            {pick(
-              'Extraindo Conclusion, Methodology e Resume em segundo plano',
-              'Extracting Conclusion, Methodology, and Resume in the background'
-            )}
-          </p>
         </div>
       )}
 
@@ -974,12 +1428,32 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               )}
             </div>
           )}
+          <div className="inline-flex items-center gap-1.5">
+            <ArrowUpDown className="w-3.5 h-3.5 text-[#64748B]" />
+            <select
+              aria-label={pick('Ordenar artigos', 'Sort articles')}
+              value={sortMode}
+              onChange={(e) => setSortMode(e.target.value as ValidatorSort)}
+              className="h-9 px-2.5 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#334155] focus:outline-none focus:border-[#1D4ED8]"
+            >
+              <option value="score_desc">{pick('Maior Score', 'Highest Score')}</option>
+              <option value="citations_desc">{pick('Mais Citados', 'Most Cited')}</option>
+              <option value="row">{pick('Ordem Original (#)', 'Original Order (#)')}</option>
+            </select>
+          </div>
         </div>
 
         <div className="inline-flex items-center gap-1 rounded-lg bg-[#E2E8F0]/70 p-1 overflow-x-auto">
           {(
             [
               { id: 'all', label: pick(`Todos (${stats.total})`, `All (${stats.total})`) },
+              {
+                id: 'coherent',
+                label: pick(
+                  `Coerentes (${stats.coherentCount})`,
+                  `Coherent (${stats.coherentCount})`
+                ),
+              },
               {
                 id: 'all_yes',
                 label: pick(`Aprovados (${stats.allYes})`, `All Yes (${stats.allYes})`),
@@ -991,6 +1465,10 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               {
                 id: 'has_no',
                 label: pick(`Com Não (${stats.hasNo})`, `With No (${stats.hasNo})`),
+              },
+              {
+                id: 'sample',
+                label: pick(`Amostra (${stats.sampled})`, `Sample (${stats.sampled})`),
               },
               ...(stats.outdated > 0
                 ? [
@@ -1044,8 +1522,12 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                   />
                 </th>
                 <th className="py-3 px-2 w-12 font-mono">#</th>
-                <th className="py-3 px-3 min-w-[280px]">
+                <th className="py-3 px-3 min-w-[260px]">
                   {pick('Artigo e Seções Disponíveis', 'Article & Available Sections')}
+                </th>
+                <th className="py-3 px-3 whitespace-nowrap">{pick('Score', 'Score')}</th>
+                <th className="py-3 px-3 min-w-[170px] max-w-[220px]">
+                  {pick('Coerência Científica', 'Scientific Coherence')}
                 </th>
                 {activeQuestions.map((q) => (
                   <th
@@ -1059,6 +1541,9 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                     </span>
                   </th>
                 ))}
+                <th className="py-3 px-3 whitespace-nowrap">
+                  {pick('Amostra', 'Sample')}
+                </th>
                 <th className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
                   {pick('Ações', 'Actions')}
                 </th>
@@ -1068,7 +1553,7 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
               {filteredArticles.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={4 + activeQuestions.length}
+                    colSpan={7 + activeQuestions.length}
                     className="py-10 px-4 text-center text-[#64748B]"
                   >
                     {pick(
@@ -1086,7 +1571,9 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                     val?.status === 'completed' && val.questionsSignature !== currentSignature;
                   const availFields = getAvailableArticleFields(article);
                   const missingFullText =
-                    !article.conclusionText.trim() && !(article.methodologyText || '').trim();
+                    !article.rawDownloaded &&
+                    !article.conclusionText.trim() &&
+                    !(article.methodologyText || '').trim();
 
                   return (
                     <tr
@@ -1125,16 +1612,27 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                           )}
                           <span>
                             {pick('Disponível:', 'Available:')}{' '}
-                            {availFields.length > 0
-                              ? availFields.map((f) => INVARIANT_SECTION_LABELS[f]).join(', ')
-                              : pick('Sem texto', 'No text')}
+                            {[
+                              ...(article.rawDownloaded ? [pick('PDF/.MD', 'PDF/.MD')] : []),
+                              ...availFields.map((f) => INVARIANT_SECTION_LABELS[f]),
+                            ].join(', ') || pick('Sem texto', 'No text')}
                           </span>
+                          {missingFullText && onGoToDownload && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <button
+                                type="button"
+                                onClick={onGoToDownload}
+                                className="text-[#1D4ED8] hover:underline font-medium"
+                              >
+                                {pick('Baixar PDF na Etapa 2', 'Download PDF in Stage 2')}
+                              </button>
+                            </>
+                          )}
                         </div>
                         {isValidatingRow && (
                           <p className="mt-1 text-xs font-medium text-[#1D4ED8]">
-                            {article.scrapeStatus === 'uploading_pdf'
-                              ? pick('Extraindo seções do PDF...', 'Extracting sections from PDF...')
-                              : pick('Validando perguntas com IA...', 'Validating questions with AI...')}
+                            {pick('Validando artigo com IA...', 'Validating article with AI...')}
                           </p>
                         )}
                         {isOutdated && !isValidatingRow && (
@@ -1150,6 +1648,69 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                           <p className="mt-1 text-xs text-[#B91C1C] line-clamp-2">
                             {val.errorNote}
                           </p>
+                        )}
+                      </td>
+
+                      {/* Composite Paper Score & Citations */}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {article.scoreBreakdown ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectArticle(article.id)}
+                            className="text-left"
+                          >
+                            <span
+                              className={`font-mono text-sm font-semibold tabular-nums ${
+                                article.scoreBreakdown.totalScore >= 75
+                                  ? 'text-[#15803D]'
+                                  : article.scoreBreakdown.totalScore >= 45
+                                  ? 'text-[#B45309]'
+                                  : 'text-[#B91C1C]'
+                              }`}
+                            >
+                              {article.scoreBreakdown.totalScore}
+                            </span>
+                            <span className="text-[11px] text-[#64748B]">/100</span>
+                            <span className="block text-[11px] font-mono tabular-nums text-[#64748B]">
+                              {typeof article.citationCount === 'number'
+                                ? `${article.citationCount} cit.`
+                                : 'cit. —'}
+                            </span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] font-mono tabular-nums text-[#94A3B8]">
+                            {typeof article.citationCount === 'number'
+                              ? `${article.citationCount} cit.`
+                              : '—'}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Scientific Coherence Cell */}
+                      <td className="py-3 px-3 max-w-[220px]">
+                        {val?.coherence ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectArticle(article.id)}
+                            className="text-left group space-y-1 w-full"
+                          >
+                            <span
+                              className={`text-xs font-semibold ${
+                                val.coherence.overallStatus === 'coherent'
+                                  ? 'text-[#15803D]'
+                                  : val.coherence.overallStatus === 'partial'
+                                  ? 'text-[#B45309]'
+                                  : 'text-[#B91C1C]'
+                              }`}
+                            >
+                              {formatCoherenceStatusLabel(val.coherence.overallStatus, lang)}
+                            </span>
+                            <p className="text-[11px] text-[#475569] line-clamp-2 group-hover:text-[#0F172A] leading-relaxed">
+                              {val.coherence.overallSummary}
+                            </p>
+                          </button>
+                        ) : (
+                          <span className="text-[#94A3B8]">{isValidatingRow ? '...' : '—'}</span>
                         )}
                       </td>
 
@@ -1190,40 +1751,59 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
                         );
                       })}
 
+                      {/* Sample & Manual Verification Cell */}
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        {article.manuallyVerified ? (
+                          <span className="inline-flex items-center gap-1 text-[#15803D] font-medium">
+                            <Check className="w-3.5 h-3.5" />
+                            {pick('Verificado', 'Verified')}
+                          </span>
+                        ) : article.inSample ? (
+                          <span className="text-[#1D4ED8] font-medium">
+                            {pick('Na amostra', 'In sample')}
+                          </span>
+                        ) : (
+                          <span className="text-[#94A3B8]">—</span>
+                        )}
+                      </td>
+
                       <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          {(article.scrapeStatus === 'paywall' || missingFullText) && (
+                          {article.rawDownloaded && onOpenRawViewer && (
                             <button
                               type="button"
-                              onClick={() => handleTriggerRowPdf(article)}
-                              title={pick(
-                                'Enviar PDF local para extrair Resume, Methodology e Conclusion',
-                                'Upload a local PDF to extract Resume, Methodology, and Conclusion'
-                              )}
-                              className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded hover:bg-[#DBEAFE] transition-colors whitespace-nowrap shrink-0"
+                              onClick={() => onOpenRawViewer(article)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded hover:bg-[#F1F5F9] transition-colors whitespace-nowrap shrink-0"
                             >
-                              <Upload className="w-3.5 h-3.5" />
-                              PDF
+                              <Eye className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                              {pick('Ver PDF/.MD', 'View PDF/.MD')}
                             </button>
                           )}
                           <button
                             type="button"
                             onClick={() => onSelectArticle(article.id)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#0F172A] border border-[#CBD5E1] rounded hover:bg-white transition-colors whitespace-nowrap shrink-0"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#0F172A] border border-[#CBD5E1] rounded hover:bg-white transition-colors whitespace-nowrap shrink-0"
                           >
                             <Eye className="w-3.5 h-3.5 text-[#64748B]" />
-                            {pick('Evidências', 'Evidence')}
+                            {pick('Inspecionar', 'Inspect')}
                           </button>
                           <button
                             type="button"
-                            disabled={isValidatingRow || isValidatingBatch || activeQuestions.length === 0}
+                            disabled={
+                              isValidatingRow ||
+                              isValidatingBatch ||
+                              (activeQuestions.length === 0 && activeCriteria.length === 0)
+                            }
                             onClick={() => onValidateSingle(article)}
                             title={pick('Validar este artigo agora', 'Validate this article now')}
-                            className="p-1.5 text-[#475569] border border-[#CBD5E1] rounded hover:bg-white hover:text-[#1D4ED8] disabled:opacity-40 transition-colors shrink-0"
+                            aria-label={pick('Validar este artigo agora', 'Validate this article now')}
+                            className="p-1.5 text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded hover:bg-[#DBEAFE] disabled:opacity-40 transition-colors shrink-0"
                           >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${isValidatingRow ? 'animate-spin' : ''}`}
-                            />
+                            {isValidatingRow ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <ClipboardCheck className="w-3.5 h-3.5" />
+                            )}
                           </button>
                         </div>
                       </td>

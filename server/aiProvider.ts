@@ -1,27 +1,50 @@
-import type { ArticleAnalysis, ArticleRecord, GeminiModelId, QuestionValidationAnswer, ValidationFieldKey } from '../src/types.ts';
+import type { ArticleAnalysis, ArticleRecord, QuestionValidationAnswer, ValidationFieldKey } from '../src/types.ts';
 import {
   analyzeArticleConclusionEnglish,
   extractConclusionFromPdfWithGemini,
+  extractMissingSectionsFromMarkdownWithGemini,
   synthesizeTetradAndTable,
   validateArticleQuestions,
   type GeminiExecutionOptions,
+  type MissingSectionsAiInput,
+  type MissingSectionsAiResult,
+  type ModelUsedLabel,
+  type StructuredSynthesisContext,
   type SynthesisResponse,
   type ValidateArticleQuestionsInput,
 } from './gemini.ts';
+import { getCredentialSource } from './credentialStore.ts';
+import {
+  AI_PROVIDER_IDS,
+  getActiveProviderConfig,
+  getMissingFields,
+  getProviderDisplayName,
+  isProviderConfigured,
+  type AIProviderId,
+} from './llmProviders.ts';
 
-export type AIProviderId = 'gemini' | 'openai' | 'anthropic' | 'local-mcp';
+export type { AIProviderId };
+
+export type AuthMode = 'server_env' | 'local_file' | 'unconfigured';
 
 export interface AIProviderStatus {
   activeProvider: AIProviderId;
+  activeProviderLabel: string;
+  activeModel: string;
   configured: boolean;
-  authMode: 'server_env';
-  supportedFutureProviders: Exclude<AIProviderId, 'gemini'>[];
+  missingFields: string[];
+  authMode: AuthMode;
+  supportedProviders: AIProviderId[];
 }
 
 export interface AIProviderAdapter {
   readonly id: AIProviderId;
   isConfigured(): boolean;
   extractConclusionFromPdf(pdfBase64: string, options?: GeminiExecutionOptions): Promise<string>;
+  extractMissingSectionsFromMarkdown(
+    input: MissingSectionsAiInput,
+    options?: GeminiExecutionOptions
+  ): Promise<MissingSectionsAiResult>;
   analyzeArticleConclusion(
     article: {
       title: string;
@@ -36,7 +59,7 @@ export interface AIProviderAdapter {
   ): Promise<ArticleAnalysis>;
   synthesizeTetradAndTable(
     analyzedArticles: ArticleRecord[],
-    options?: GeminiExecutionOptions
+    options?: GeminiExecutionOptions & StructuredSynthesisContext
   ): Promise<SynthesisResponse>;
   validateArticleQuestions(
     input: ValidateArticleQuestionsInput,
@@ -44,59 +67,59 @@ export interface AIProviderAdapter {
   ): Promise<{
     answers: QuestionValidationAnswer[];
     fieldsEvaluated: ValidationFieldKey[];
-    modelUsed: GeminiModelId;
+    modelUsed: ModelUsedLabel;
   }>;
 }
 
-/**
- * Active server-side Gemini adapter.
- * Credentials are read strictly from process.env.GEMINI_API_KEY on the server
- * and are never exposed to client bundles or browser storage.
- */
-const geminiProviderAdapter: AIProviderAdapter = {
-  id: 'gemini',
-  isConfigured: () => Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0),
-  extractConclusionFromPdf: extractConclusionFromPdfWithGemini,
-  analyzeArticleConclusion: analyzeArticleConclusionEnglish,
-  synthesizeTetradAndTable,
-  validateArticleQuestions,
-};
+function resolveAuthMode(provider: AIProviderId, configured: boolean): AuthMode {
+  if (!configured) return 'unconfigured';
+  const primaryKeyName =
+    provider === 'gemini'
+      ? 'GEMINI_API_KEY'
+      : provider === 'vertex'
+      ? getCredentialSource('VERTEX_API_KEY') !== 'none'
+        ? 'VERTEX_API_KEY'
+        : 'VERTEX_PROJECT'
+      : provider === 'openai'
+      ? 'OPENAI_API_KEY'
+      : provider === 'anthropic'
+      ? 'ANTHROPIC_API_KEY'
+      : 'OPENAI_COMPAT_BASE_URL';
+  const src = getCredentialSource(primaryKeyName);
+  if (src === 'env') return 'server_env';
+  if (src === 'file') return 'local_file';
+  return 'unconfigured';
+}
 
 /**
- * #TODO (Multi-Provider Extensibility — OpenAI & Anthropic):
- * Future server-side adapters should implement `AIProviderAdapter` and read their
- * respective keys strictly from server-side environment variables:
- *   - OpenAIAdapter:    process.env.OPENAI_API_KEY (e.g. gpt-4.1 / o4-mini)
- *   - AnthropicAdapter: process.env.ANTHROPIC_API_KEY (e.g. claude-sonnet-4)
- * Keep all provider credentials exclusively on the server; never collect or store
- * raw API keys in browser localStorage/sessionStorage or frontend bundles.
- *
- * #TODO (Local MCP / Local Auth Gateway — Architecture Note):
- * Validated idea: using a local Model Context Protocol (MCP) server (communicating
- * over stdio or 127.0.0.1 with a local auth token) is a strong future pattern for
- * offline/downloaded multi-provider workflows. An `McpLocalProviderAdapter` could
- * delegate structured analysis & synthesis tool calls to the user's local MCP host,
- * keeping OAuth/API credentials for Gemini, OpenAI, or Anthropic centralized inside
- * one local daemon instead of duplicating secrets per app.
+ * Dynamic server-side AI adapter.
+ * Routes all operations through server/gemini.ts -> server/llmProviders.ts using
+ * the active provider configured in process.env or the local 0600 credentials file.
  */
-const SUPPORTED_FUTURE_PROVIDERS: Exclude<AIProviderId, 'gemini'>[] = [
-  'openai',
-  'anthropic',
-  'local-mcp',
-];
-
 export function getActiveAIProvider(): AIProviderAdapter {
-  // #TODO: Select adapter dynamically via server-side process.env.AI_PROVIDER once
-  // OpenAI, Anthropic, or local MCP adapters are implemented.
-  return geminiProviderAdapter;
+  const cfg = getActiveProviderConfig();
+  return {
+    id: cfg.id,
+    isConfigured: () => isProviderConfigured(getActiveProviderConfig()),
+    extractConclusionFromPdf: extractConclusionFromPdfWithGemini,
+    extractMissingSectionsFromMarkdown: extractMissingSectionsFromMarkdownWithGemini,
+    analyzeArticleConclusion: analyzeArticleConclusionEnglish,
+    synthesizeTetradAndTable,
+    validateArticleQuestions,
+  };
 }
 
 export function getAIProviderStatus(): AIProviderStatus {
-  const active = getActiveAIProvider();
+  const cfg = getActiveProviderConfig();
+  const missingFields = getMissingFields(cfg);
+  const configured = missingFields.length === 0;
   return {
-    activeProvider: active.id,
-    configured: active.isConfigured(),
-    authMode: 'server_env',
-    supportedFutureProviders: [...SUPPORTED_FUTURE_PROVIDERS],
+    activeProvider: cfg.id,
+    activeProviderLabel: getProviderDisplayName(cfg.id),
+    activeModel: cfg.model,
+    configured,
+    missingFields,
+    authMode: resolveAuthMode(cfg.id, configured),
+    supportedProviders: [...AI_PROVIDER_IDS],
   };
 }

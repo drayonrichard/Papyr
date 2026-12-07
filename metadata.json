@@ -1,6 +1,6 @@
 {
-  "name": "Sinteze SDLC",
-  "description": "Raspador de conclusões de artigos científicos integrado ao Google Sheets com extração via IA e atualização da Tétrade SDLC e Tabela A1-A10.",
+  "name": "Papyr",
+  "description": "Plataforma de revisão sistemática de literatura científica com descoberta acadêmica, conversão PDF para Markdown (.MD), validação por perguntas/coerência e síntese científica via IA.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
