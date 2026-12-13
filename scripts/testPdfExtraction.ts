@@ -22,7 +22,6 @@ import {
   extractPdfLinksFromHtml,
   extractRawPdfWithDiagnostics,
   extractSectionsFromMarkdown,
-  extractSectionsFromPlainText,
   normalizeLatexDelimiters,
   pruneMarkdownBeforeTerminalSections,
   slicePdfPages,

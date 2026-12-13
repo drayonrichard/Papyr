@@ -5,7 +5,7 @@ import { convert as convertPdfToMarkdownCore, MAX_FILE_SIZE as PDF2MD_MAX_FILE_S
 import { convertPdfWithLocalDocling } from './doclingClient.ts';
 import { postProcessScientificMarkdown } from './markdownPostProcess.ts';
 import { PDFDocument } from 'pdf-lib';
-import { extractText, getDocumentProxy, getResolvedPDFJS } from 'unpdf';
+import { getDocumentProxy, getResolvedPDFJS } from 'unpdf';
 import type {
   ContentSource,
   MarkdownSourceMode,
@@ -492,7 +492,7 @@ export interface ExtractedAcademicSections {
   detectedHeadings: string[];
 }
 
-function isFalsePositiveHeadingLine(rawLine: string, strippedText: string): boolean {
+function isFalsePositiveHeadingLine(_rawLine: string, strippedText: string): boolean {
   const trimmed = strippedText.trim();
   if (!trimmed || trimmed.length < 2 || trimmed.length > 130) return true;
 

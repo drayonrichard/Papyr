@@ -105,7 +105,7 @@ import {
 import { normalizeKnownOaPdfHref } from './utils/oaUrlNormalizer';
 import { enrichCitationsOpenAlexBrowser } from './utils/browserAcademicFallback';
 import { base64ToBlob } from './utils/zipBuilder';
-import { sleepAbortable } from './utils/batchRunner';
+import { runAbortableBatch, sleepAbortable } from './utils/batchRunner';
 
 function normalizeBatchConcurrency(raw?: unknown): BatchConcurrency {
   if (raw === 1 || raw === 2 || raw === 3) return raw;
@@ -309,26 +309,6 @@ export default function App() {
   const cancelRawBatchRef = useRef(false);
   const rawBatchAbortRef = useRef<AbortController | null>(null);
 
-  // Batch queue & synthesis state
-  const [isBatchRunning, setIsBatchRunning] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{
-    done: number;
-    total: number;
-    activeCount: number;
-    currentTitle: string;
-    downgradedToSingle: boolean;
-    effectiveConcurrency: BatchConcurrency;
-  }>({
-    done: 0,
-    total: 0,
-    activeCount: 0,
-    currentTitle: '',
-    downgradedToSingle: false,
-    effectiveConcurrency: 2,
-  });
-  const cancelBatchRef = useRef(false);
-  const analysisBatchAbortRef = useRef<AbortController | null>(null);
-
   // Unified Validator batch state
   const [isValidatingBatch, setIsValidatingBatch] = useState(false);
   const [validationProgress, setValidationProgress] = useState<{
@@ -351,20 +331,6 @@ export default function App() {
 
   // Citation enrichment loading state
   const [isEnrichingCitations, setIsEnrichingCitations] = useState(false);
-
-  const workspaceSessionRef = useRef(0);
-  const manualPdfQueueRef = useRef<
-    Array<{ article: ArticleRecord; file: File; session: number; triggerValidator: boolean }>
-  >([]);
-  const manualPdfActiveIdsRef = useRef<Set<string>>(new Set());
-  const manualPdfActiveWorkersRef = useRef(0);
-  const manualPdfEffectiveLimitRef = useRef<BatchConcurrency>(2);
-  const manualPdfDowngradedRef = useRef(false);
-  const [manualPdfStatus, setManualPdfStatus] = useState({
-    active: 0,
-    queued: 0,
-    downgradedToSingle: false,
-  });
 
   const [isSynthesizing, setIsSynthesizing] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -498,8 +464,6 @@ export default function App() {
       setSessionExpired(true);
       cancelRawBatchRef.current = true;
       rawBatchAbortRef.current?.abort();
-      cancelBatchRef.current = true;
-      analysisBatchAbortRef.current?.abort();
       cancelValidationBatchRef.current = true;
       validationBatchAbortRef.current?.abort();
     };
@@ -529,17 +493,9 @@ export default function App() {
   const resetRunningQueues = () => {
     cancelRawBatchRef.current = true;
     rawBatchAbortRef.current?.abort();
-    cancelBatchRef.current = true;
-    analysisBatchAbortRef.current?.abort();
     cancelValidationBatchRef.current = true;
     validationBatchAbortRef.current?.abort();
-    workspaceSessionRef.current += 1;
-    manualPdfQueueRef.current = [];
-    manualPdfActiveIdsRef.current.clear();
-    manualPdfDowngradedRef.current = false;
-    setManualPdfStatus({ active: 0, queued: 0, downgradedToSingle: false });
     setIsRawBatchRunning(false);
-    setIsBatchRunning(false);
     setIsValidatingBatch(false);
     setSelectedArticleId(null);
     setRawViewerArticleId(null);
@@ -835,8 +791,6 @@ export default function App() {
     updateActiveProject((prev) => ({ ...prev, coherenceCriteria: next }));
   const handleValidationDefaultFieldsChange = (next: ValidationFieldKey[]) =>
     updateActiveProject((prev) => ({ ...prev, validationDefaultFields: next }));
-  const handleValidationAutoScrapeChange = (next: boolean) =>
-    updateActiveProject((prev) => ({ ...prev, validationAutoScrape: next }));
   const handleChangeResearchContext = (patch: {
     researchTopic?: string;
     researchObjective?: string;
@@ -1333,76 +1287,24 @@ export default function App() {
     }
 
     const limit: BatchConcurrency = batchConcurrencyRef.current;
-    let nextIndex = 0;
-    let doneCount = 0;
-    let activeCount = 0;
-    let latestTitle = '';
-
-    const syncProgress = () => {
-      setRawBatchProgress({
-        done: doneCount,
-        total: dedupedIds.length,
-        activeCount,
-        currentTitle: latestTitle,
-      });
-    };
-
-    syncProgress();
-
-    const sleepAbortable = (ms: number) =>
-      new Promise<void>((resolve) => {
-        if (controller.signal.aborted) {
-          resolve();
-          return;
-        }
-        const onAbort = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          controller.signal.removeEventListener('abort', onAbort);
-          resolve();
-        }, ms);
-        controller.signal.addEventListener('abort', onAbort, { once: true });
-      });
-
-    const workerCount = Math.min(limit, dedupedIds.length);
-    const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
-      (async () => {
-        if (workerIdx > 0) {
-          await sleepAbortable(workerIdx * 250);
-        }
-
-        while (!cancelRawBatchRef.current && !controller.signal.aborted) {
-          const currentIdx = nextIndex;
-          if (currentIdx >= dedupedIds.length) break;
-          nextIndex += 1;
-
-          const art = articleMap.get(dedupedIds[currentIdx]);
-          if (!art) {
-            doneCount += 1;
-            syncProgress();
-            continue;
-          }
-
-          activeCount += 1;
-          latestTitle = art.title;
-          syncProgress();
-
-          await downloadRawSingle(art, controller.signal);
-
-          activeCount = Math.max(0, activeCount - 1);
-          doneCount += 1;
-          syncProgress();
-
-          if (!cancelRawBatchRef.current && !controller.signal.aborted && nextIndex < dedupedIds.length) {
-            await sleepAbortable(250);
-          }
-        }
-      })()
-    );
-
-    await Promise.all(workers);
+    await runAbortableBatch({
+      items: dedupedArticles,
+      concurrency: limit,
+      signal: controller.signal,
+      staggerMs: 250,
+      delayBetweenMs: 250,
+      onProgress: ({ done, total, activeCount, currentItem }) => {
+        setRawBatchProgress({
+          done,
+          total,
+          activeCount,
+          currentTitle: currentItem?.title || '',
+        });
+      },
+      worker: async (art, signal) => {
+        await downloadRawSingle(art, signal);
+      },
+    });
     if (rawBatchAbortRef.current === controller) {
       rawBatchAbortRef.current = null;
     }
@@ -1945,19 +1847,6 @@ export default function App() {
     return null;
   };
 
-  const handleExtractSectionsFromRaw = async (article: ArticleRecord) => {
-    setGlobalError(null);
-    const prepared = await ensureSectionsPreparedFromRaw(article, true);
-    if (!prepared) {
-      throw new Error(
-        pick(
-          'Nenhum arquivo bruto encontrado localmente para este artigo. Baixe-o primeiro na Etapa 2.',
-          'No local raw article found for this paper. Download it in Stage 2 first.'
-        )
-      );
-    }
-  };
-
   // Batch OpenAlex Citation Enrichment
   const handleEnrichCitations = async () => {
     const list = activeProjectRef.current.articles;
@@ -2213,102 +2102,6 @@ export default function App() {
       });
       return 'error';
     }
-  };
-
-  const handleStartBatch = async (ids: string[]) => {
-    if (ids.length === 0 || isBatchRunning) return;
-    setGlobalError(null);
-    cancelBatchRef.current = false;
-    setIsBatchRunning(true);
-
-    const articleMap = new Map(activeProject.articles.map((a) => [a.id, a]));
-    // Pre-download Set guard: strip duplicate canonical Title/DOI before scraping or downloading PDFs
-    const candidateArticles = ids
-      .map((id) => articleMap.get(id))
-      .filter((a): a is ArticleRecord => Boolean(a));
-    const { unique: dedupedArticles } =
-      deduplicateArticleRecordsFirstOccurrence(candidateArticles);
-    const dedupedIds = dedupedArticles.map((a) => a.id);
-
-    if (dedupedIds.length === 0) {
-      setIsBatchRunning(false);
-      return;
-    }
-
-    const initialLimit: BatchConcurrency = batchConcurrency;
-    let effectiveLimit: BatchConcurrency = initialLimit;
-    let downgraded = false;
-    let nextIndex = 0;
-    let doneCount = 0;
-    let activeCount = 0;
-    let latestTitle = '';
-
-    const syncProgress = () => {
-      setBatchProgress({
-        done: doneCount,
-        total: dedupedIds.length,
-        activeCount,
-        currentTitle: latestTitle,
-        downgradedToSingle: downgraded,
-        effectiveConcurrency: effectiveLimit,
-      });
-    };
-
-    syncProgress();
-
-    const workerCount = Math.min(initialLimit, dedupedIds.length);
-    const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
-      (async () => {
-        if (workerIdx > 0) {
-          await new Promise((resolve) => setTimeout(resolve, workerIdx * 350));
-        }
-
-        while (!cancelBatchRef.current) {
-          if (workerIdx >= effectiveLimit) break;
-          const currentIdx = nextIndex;
-          if (currentIdx >= dedupedIds.length) break;
-          nextIndex += 1;
-
-          const art = articleMap.get(dedupedIds[currentIdx]);
-          if (!art) {
-            doneCount += 1;
-            syncProgress();
-            continue;
-          }
-
-          activeCount += 1;
-          latestTitle = art.title;
-          syncProgress();
-
-          const outcome = await scrapeAndAnalyzeSingle(art, false);
-
-          activeCount = Math.max(0, activeCount - 1);
-          doneCount += 1;
-
-          if (outcome === 'error' && effectiveLimit > 1) {
-            effectiveLimit = 1;
-            downgraded = true;
-          }
-
-          syncProgress();
-
-          if (!cancelBatchRef.current && nextIndex < dedupedIds.length && workerIdx < effectiveLimit) {
-            await new Promise((resolve) =>
-              setTimeout(resolve, effectiveLimit === 1 ? 750 : 450)
-            );
-          }
-        }
-      })()
-    );
-
-    await Promise.all(workers);
-    setIsBatchRunning(false);
-  };
-
-  const handleStopBatch = () => {
-    cancelBatchRef.current = true;
-    analysisBatchAbortRef.current?.abort();
-    setIsBatchRunning(false);
   };
 
   // Unified Validator: Questions + Scientific Coherence + Composite Score
@@ -2701,182 +2494,6 @@ export default function App() {
     setIsValidatingBatch(false);
   };
 
-  // Manual single-row PDF upload queue
-  const syncManualPdfStatus = () => {
-    setManualPdfStatus({
-      active: manualPdfActiveWorkersRef.current,
-      queued: manualPdfQueueRef.current.length,
-      downgradedToSingle: manualPdfDowngradedRef.current,
-    });
-  };
-
-  const processSingleManualPdfJob = async (job: {
-    article: ArticleRecord;
-    file: File;
-    session: number;
-    triggerValidator: boolean;
-  }): Promise<'completed' | 'error'> => {
-    const { article, file, session, triggerValidator } = job;
-    if (workspaceSessionRef.current !== session) return 'completed';
-
-    updateArticle(article.id, {
-      scrapeStatus: 'uploading_pdf',
-      scrapeNote: `Lendo e extraindo seções de "${file.name}"...`,
-    });
-
-    try {
-      const formData = new FormData();
-      formData.append('pdf', file);
-      formData.append('model', selectedModelRef.current);
-      formData.append('allowFallback', String(allowFallbackRef.current));
-
-      const uploadResult = await safeFetchJson<{
-        introductionText?: string;
-        methodologyText?: string;
-        resultsText?: string;
-        resumeText?: string;
-        conclusionText?: string;
-        note?: string;
-        error?: string;
-      }>('/api/articles/upload-pdf', {
-        method: 'POST',
-        body: formData,
-      });
-
-      if (workspaceSessionRef.current !== session) return 'completed';
-
-      if (
-        !uploadResult.ok ||
-        (!uploadResult.data?.conclusionText &&
-          !uploadResult.data?.methodologyText &&
-          !uploadResult.data?.resultsText &&
-          !uploadResult.data?.introductionText &&
-          !uploadResult.data?.resumeText)
-      ) {
-        throw new Error(uploadResult.error || 'Falha ao ler o arquivo PDF.');
-      }
-
-      const extractedIntro = uploadResult.data.introductionText || article.introductionText;
-      const extractedMethodology =
-        uploadResult.data.methodologyText || article.methodologyText;
-      const extractedResults = uploadResult.data.resultsText || article.resultsText;
-      const extractedResume = uploadResult.data.resumeText || article.resumeText;
-      const extractedConclusion = uploadResult.data.conclusionText || article.conclusionText || '';
-
-      const updatedArticle: ArticleRecord = {
-        ...article,
-        introductionText: extractedIntro,
-        methodologyText: extractedMethodology,
-        resultsText: extractedResults,
-        resumeText: extractedResume,
-        conclusionText: extractedConclusion,
-        contentSource: 'manual_pdf',
-        scrapeNote: uploadResult.data.note,
-      };
-
-      if (triggerValidator) {
-        updateArticle(article.id, {
-          introductionText: extractedIntro,
-          methodologyText: extractedMethodology,
-          resultsText: extractedResults,
-          resumeText: extractedResume,
-          conclusionText: extractedConclusion,
-          contentSource: 'manual_pdf',
-          scrapeNote: uploadResult.data.note,
-          scrapeStatus: article.analysis ? 'completed' : 'pending',
-        });
-        const valOutcome = await validateSingleArticle(updatedArticle);
-        return valOutcome === 'completed' ? 'completed' : 'error';
-      }
-
-      updateArticle(article.id, {
-        introductionText: extractedIntro,
-        methodologyText: extractedMethodology,
-        resultsText: extractedResults,
-        resumeText: extractedResume,
-        conclusionText: extractedConclusion,
-        contentSource: 'manual_pdf',
-        scrapeNote: uploadResult.data.note,
-        scrapeStatus: 'analyzing',
-      });
-
-      if (extractedConclusion.trim().length >= 40) {
-        await analyzeArticle(updatedArticle, extractedConclusion);
-      } else {
-        updateArticle(article.id, { scrapeStatus: 'pending' });
-      }
-      return 'completed';
-    } catch (err) {
-      if (workspaceSessionRef.current === session) {
-        updateArticle(article.id, {
-          scrapeStatus: 'error',
-          scrapeNote: err instanceof Error ? err.message : 'Erro ao processar PDF manual.',
-        });
-      }
-      return 'error';
-    }
-  };
-
-  const pumpManualPdfQueue = () => {
-    if (manualPdfActiveWorkersRef.current === 0 && manualPdfQueueRef.current.length > 0) {
-      manualPdfEffectiveLimitRef.current = batchConcurrencyRef.current;
-      manualPdfDowngradedRef.current = false;
-    }
-
-    while (
-      manualPdfActiveWorkersRef.current < manualPdfEffectiveLimitRef.current &&
-      manualPdfQueueRef.current.length > 0
-    ) {
-      const nextJob = manualPdfQueueRef.current.shift();
-      if (!nextJob) break;
-
-      manualPdfActiveWorkersRef.current += 1;
-      manualPdfActiveIdsRef.current.add(nextJob.article.id);
-      syncManualPdfStatus();
-
-      void (async () => {
-        const outcome = await processSingleManualPdfJob(nextJob);
-        manualPdfActiveIdsRef.current.delete(nextJob.article.id);
-        manualPdfActiveWorkersRef.current = Math.max(0, manualPdfActiveWorkersRef.current - 1);
-
-        if (outcome === 'error' && manualPdfEffectiveLimitRef.current > 1) {
-          manualPdfEffectiveLimitRef.current = 1;
-          manualPdfDowngradedRef.current = true;
-        }
-
-        if (manualPdfActiveWorkersRef.current === 0 && manualPdfQueueRef.current.length === 0) {
-          manualPdfDowngradedRef.current = false;
-          manualPdfEffectiveLimitRef.current = batchConcurrencyRef.current;
-        }
-
-        syncManualPdfStatus();
-
-        if (manualPdfQueueRef.current.length > 0) {
-          setTimeout(() => pumpManualPdfQueue(), 300);
-        }
-      })();
-    }
-  };
-
-  const handleUploadManualPdf = (article: ArticleRecord, file: File) => {
-    setGlobalError(null);
-    if (manualPdfActiveIdsRef.current.has(article.id)) return;
-    manualPdfQueueRef.current = manualPdfQueueRef.current.filter(
-      (item) => item.article.id !== article.id
-    );
-
-    const session = workspaceSessionRef.current;
-    const triggerValidator = true;
-    manualPdfQueueRef.current.push({ article, file, session, triggerValidator });
-
-    updateArticle(article.id, {
-      scrapeStatus: 'uploading_pdf',
-      scrapeNote: `PDF "${file.name}" enfileirado para leitura em segundo plano...`,
-    });
-
-    syncManualPdfStatus();
-    pumpManualPdfQueue();
-  };
 
   const handleGenerateSample = (percentage: number) => {
     const analyzed = activeProject.articles.filter(
@@ -3205,21 +2822,6 @@ export default function App() {
     }
   };
 
-  const handleVerifyAndUnlockGemini = async (): Promise<{ ok: boolean; configured: boolean }> => {
-    setIsRenewingSession(true);
-    try {
-      const res = await initLocalSession(true);
-      setLocalSessionActive(res.sessionActive);
-      if (res.provider) setProviderStatus(res.provider);
-      return {
-        ok: res.ok,
-        configured: Boolean(res.provider?.configured),
-      };
-    } finally {
-      setIsRenewingSession(false);
-    }
-  };
-
   const isStructuredProject = isStructuredTetradTemplate(activeProject.templateKind);
 
   const visibleNavItems = useMemo(
@@ -3243,9 +2845,7 @@ export default function App() {
       <FirstRunOnboardingView
         providerStatus={providerStatus}
         localSessionActive={localSessionActive}
-        isRenewingSession={isRenewingSession}
         onProviderStatusChange={setProviderStatus}
-        onVerifyAndUnlockGemini={handleVerifyAndUnlockGemini}
         onCreateFirstProject={handleCreateFirstProjectFromOnboarding}
         onRestoreBackup={handleRestoreAllProjects}
       />
@@ -3710,12 +3310,10 @@ export default function App() {
               coherenceCriteria={coherenceCriteria}
               scoringWeights={scoringWeights}
               validationDefaultFields={validationDefaultFields}
-              validationAutoScrape={validationAutoScrape}
               onChangeValidationQuestions={handleValidationQuestionsChange}
               onChangeCoherenceCriteria={handleCoherenceCriteriaChange}
               onChangeScoringWeights={handleChangeScoringWeights}
               onChangeValidationDefaultFields={handleValidationDefaultFieldsChange}
-              onChangeValidationAutoScrape={handleValidationAutoScrapeChange}
               isEnrichingCitations={isEnrichingCitations}
               onEnrichCitations={() => {
                 void handleEnrichCitations();
@@ -3818,7 +3416,6 @@ export default function App() {
           coherenceCriteria.some((c) => c.enabled && c.label.trim().length > 0)
         }
         onOpenRawViewer={(art) => setRawViewerArticleId(art.id)}
-        onExtractSectionsFromRaw={handleExtractSectionsFromRaw}
         onGoToDownload={() => setActiveSection('download')}
       />
 

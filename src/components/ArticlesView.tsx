@@ -43,12 +43,10 @@ interface ArticlesViewProps {
   coherenceCriteria: CoherenceCriterion[];
   scoringWeights: ScoringWeights;
   validationDefaultFields: ValidationFieldKey[];
-  validationAutoScrape: boolean;
   onChangeValidationQuestions: (next: ValidationQuestion[]) => void;
   onChangeCoherenceCriteria: (next: CoherenceCriterion[]) => void;
   onChangeScoringWeights: (next: ScoringWeights) => void;
   onChangeValidationDefaultFields: (next: ValidationFieldKey[]) => void;
-  onChangeValidationAutoScrape: (next: boolean) => void;
   isEnrichingCitations?: boolean;
   onEnrichCitations?: () => void;
   isValidatingBatch: boolean;
@@ -93,12 +91,10 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
   coherenceCriteria,
   scoringWeights,
   validationDefaultFields,
-  validationAutoScrape,
   onChangeValidationQuestions,
   onChangeCoherenceCriteria,
   onChangeScoringWeights,
   onChangeValidationDefaultFields,
-  onChangeValidationAutoScrape,
   isEnrichingCitations,
   onEnrichCitations,
   isValidatingBatch,
@@ -160,12 +156,10 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
       coherenceCriteria={coherenceCriteria}
       scoringWeights={scoringWeights}
       defaultFields={validationDefaultFields}
-      autoScrape={validationAutoScrape}
       onChangeQuestions={onChangeValidationQuestions}
       onChangeCoherenceCriteria={onChangeCoherenceCriteria}
       onChangeScoringWeights={onChangeScoringWeights}
       onChangeDefaultFields={onChangeValidationDefaultFields}
-      onChangeAutoScrape={onChangeValidationAutoScrape}
       isEnrichingCitations={isEnrichingCitations}
       onEnrichCitations={onEnrichCitations}
       isValidatingBatch={isValidatingBatch}

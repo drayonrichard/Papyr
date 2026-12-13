@@ -40,7 +40,6 @@ import {
   createDefaultCoherenceCriteria,
   createDefaultValidationQuestions,
   DEFAULT_SCORING_WEIGHTS,
-  getEffectiveQuestionFields,
   VALIDATION_FIELD_OPTIONS,
 } from '../data/validationDefaults';
 import {
@@ -80,12 +79,10 @@ interface QuestionValidatorViewProps {
   coherenceCriteria: CoherenceCriterion[];
   scoringWeights: ScoringWeights;
   defaultFields: ValidationFieldKey[];
-  autoScrape: boolean;
   onChangeQuestions: (next: ValidationQuestion[]) => void;
   onChangeCoherenceCriteria: (next: CoherenceCriterion[]) => void;
   onChangeScoringWeights: (next: ScoringWeights) => void;
   onChangeDefaultFields: (next: ValidationFieldKey[]) => void;
-  onChangeAutoScrape: (next: boolean) => void;
   isEnrichingCitations?: boolean;
   onEnrichCitations?: () => void;
   isValidatingBatch: boolean;
@@ -164,12 +161,10 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
   coherenceCriteria,
   scoringWeights,
   defaultFields,
-  autoScrape,
   onChangeQuestions,
   onChangeCoherenceCriteria,
   onChangeScoringWeights,
   onChangeDefaultFields,
-  onChangeAutoScrape,
   isEnrichingCitations = false,
   onEnrichCitations,
   isValidatingBatch,

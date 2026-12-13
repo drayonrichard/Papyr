@@ -40,7 +40,6 @@ interface ArticleDrawerProps {
   onValidateQuestions?: (article: ArticleRecord) => Promise<void>;
   hasActiveValidationQuestions?: boolean;
   onOpenRawViewer?: (article: ArticleRecord) => void;
-  onExtractSectionsFromRaw?: (article: ArticleRecord) => Promise<void>;
   onGoToDownload?: () => void;
 }
 
@@ -53,7 +52,6 @@ export const ArticleDrawer: React.FC<ArticleDrawerProps> = ({
   onValidateQuestions,
   hasActiveValidationQuestions = false,
   onOpenRawViewer,
-  onExtractSectionsFromRaw,
   onGoToDownload,
 }) => {
   const { lang, pick } = useI18n();
