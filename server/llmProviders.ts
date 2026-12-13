@@ -13,13 +13,15 @@
  */
 import { GoogleGenAI } from '@google/genai';
 import { getCredential, type CredentialName } from './credentialStore.ts';
+import {
+  AI_PROVIDER_IDS,
+  getDefaultModel,
+  isAIProviderId,
+  normalizeStoredModelId,
+  type AIProviderId,
+} from '../src/data/aiModelCatalog.ts';
 
-export const AI_PROVIDER_IDS = ['gemini', 'vertex', 'openai', 'anthropic', 'openai_compatible'] as const;
-export type AIProviderId = (typeof AI_PROVIDER_IDS)[number];
-
-export function isAIProviderId(value: unknown): value is AIProviderId {
-  return typeof value === 'string' && (AI_PROVIDER_IDS as readonly string[]).includes(value);
-}
+export { AI_PROVIDER_IDS, isAIProviderId, type AIProviderId };
 
 export interface ProviderConfig {
   id: AIProviderId;
@@ -50,7 +52,9 @@ export function getProviderDisplayName(id: AIProviderId): string {
     case 'anthropic':
       return 'Anthropic Claude';
     case 'openai_compatible':
-      return 'Servidor compatível com OpenAI';
+      return 'Local / OpenAI-Compat (Ollama / LM Studio)';
+    case 'none':
+      return 'Modo sem IA (0 tokens)';
   }
 }
 
@@ -65,12 +69,19 @@ export function resolveProviderConfig(id: AIProviderId, overrides: CredentialOve
   };
   switch (id) {
     case 'gemini':
-      return { id, apiKey: get('GEMINI_API_KEY'), model: '', baseUrl: '', project: '', location: '' };
+      return {
+        id,
+        apiKey: get('GEMINI_API_KEY'),
+        model: normalizeStoredModelId(get('GEMINI_MODEL')) || getDefaultModel('gemini'),
+        baseUrl: '',
+        project: '',
+        location: '',
+      };
     case 'vertex':
       return {
         id,
         apiKey: get('VERTEX_API_KEY'),
-        model: '',
+        model: normalizeStoredModelId(get('VERTEX_MODEL')) || getDefaultModel('vertex'),
         baseUrl: '',
         project: get('VERTEX_PROJECT'),
         location: get('VERTEX_LOCATION') || 'global',
@@ -79,7 +90,7 @@ export function resolveProviderConfig(id: AIProviderId, overrides: CredentialOve
       return {
         id,
         apiKey: get('OPENAI_API_KEY'),
-        model: get('OPENAI_MODEL'),
+        model: normalizeStoredModelId(get('OPENAI_MODEL')) || getDefaultModel('openai'),
         baseUrl: get('OPENAI_BASE_URL') || DEFAULT_OPENAI_BASE_URL,
         project: '',
         location: '',
@@ -88,7 +99,7 @@ export function resolveProviderConfig(id: AIProviderId, overrides: CredentialOve
       return {
         id,
         apiKey: get('ANTHROPIC_API_KEY'),
-        model: get('ANTHROPIC_MODEL'),
+        model: normalizeStoredModelId(get('ANTHROPIC_MODEL')) || getDefaultModel('anthropic'),
         baseUrl: get('ANTHROPIC_BASE_URL') || DEFAULT_ANTHROPIC_BASE_URL,
         project: '',
         location: '',
@@ -99,6 +110,15 @@ export function resolveProviderConfig(id: AIProviderId, overrides: CredentialOve
         apiKey: get('OPENAI_COMPAT_API_KEY'),
         model: get('OPENAI_COMPAT_MODEL'),
         baseUrl: get('OPENAI_COMPAT_BASE_URL'),
+        project: '',
+        location: '',
+      };
+    case 'none':
+      return {
+        id,
+        apiKey: '',
+        model: '',
+        baseUrl: '',
         project: '',
         location: '',
       };
@@ -117,22 +137,36 @@ export function getMissingFields(cfg: ProviderConfig): string[] {
       break;
     case 'openai':
       if (!cfg.apiKey) missing.push('OPENAI_API_KEY');
-      if (!cfg.model) missing.push('OPENAI_MODEL');
       break;
     case 'anthropic':
       if (!cfg.apiKey) missing.push('ANTHROPIC_API_KEY');
-      if (!cfg.model) missing.push('ANTHROPIC_MODEL');
       break;
     case 'openai_compatible':
       if (!cfg.baseUrl) missing.push('OPENAI_COMPAT_BASE_URL');
       if (!cfg.model) missing.push('OPENAI_COMPAT_MODEL');
+      break;
+    case 'none':
       break;
   }
   return missing;
 }
 
 export function isProviderConfigured(cfg: ProviderConfig): boolean {
+  if (cfg.id === 'none') return true;
   return getMissingFields(cfg).length === 0;
+}
+
+export function isAIEnabled(cfg: ProviderConfig = getActiveProviderConfig()): boolean {
+  if (cfg.id === 'none') return false;
+  return isProviderConfigured(cfg);
+}
+
+/**
+ * Returns true if the provider supports binary `application/pdf` input in multimodal prompts.
+ * Local OpenAI-compatible servers (Ollama / LM Studio) do not support `type: 'file'` PDF blocks.
+ */
+export function providerSupportsPdfInput(id: AIProviderId): boolean {
+  return id === 'gemini' || id === 'vertex' || id === 'anthropic' || id === 'openai';
 }
 
 export function getActiveProviderId(): AIProviderId {
@@ -176,17 +210,31 @@ function joinUrl(base: string, suffix: string): string {
 }
 
 async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const externalSignal = init.signal;
+  if (externalSignal?.aborted) {
+    throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
+      if (externalSignal?.aborted && !timedOut) {
+        throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+      }
       throw new Error('deadline exceeded: o provedor de IA não respondeu dentro do tempo limite.');
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -354,7 +402,11 @@ function buildOpenAIMessages(req: NeutralRequest): unknown[] {
   return messages;
 }
 
-async function generateOpenAI(cfg: ProviderConfig, req: NeutralRequest): Promise<string> {
+async function generateOpenAI(
+  cfg: ProviderConfig,
+  req: NeutralRequest,
+  signal?: AbortSignal
+): Promise<string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'User-Agent': USER_AGENT,
@@ -366,7 +418,7 @@ async function generateOpenAI(cfg: ProviderConfig, req: NeutralRequest): Promise
     if (responseFormat) body.response_format = responseFormat;
     return fetchWithTimeout(
       joinUrl(cfg.baseUrl, 'chat/completions'),
-      { method: 'POST', headers, body: JSON.stringify(body) },
+      { method: 'POST', headers, body: JSON.stringify(body), signal },
       GENERATION_TIMEOUT_MS
     );
   };
@@ -421,7 +473,11 @@ function anthropicMaxTokens(): number {
   return Number.isFinite(raw) && raw >= 256 ? Math.floor(raw) : 16000;
 }
 
-async function generateAnthropic(cfg: ProviderConfig, req: NeutralRequest): Promise<string> {
+async function generateAnthropic(
+  cfg: ProviderConfig,
+  req: NeutralRequest,
+  signal?: AbortSignal
+): Promise<string> {
   const content: unknown[] = [];
   for (const part of req.parts) {
     if (part.inlineData) {
@@ -469,6 +525,7 @@ async function generateAnthropic(cfg: ProviderConfig, req: NeutralRequest): Prom
         'anthropic-version': ANTHROPIC_VERSION,
       },
       body: JSON.stringify(body),
+      signal,
     },
     GENERATION_TIMEOUT_MS
   );
@@ -495,8 +552,12 @@ async function generateAnthropic(cfg: ProviderConfig, req: NeutralRequest): Prom
  */
 export async function generateWithNonGoogleProvider(
   cfg: ProviderConfig,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
+  signal?: AbortSignal
 ): Promise<{ text: string }> {
+  if (signal?.aborted) {
+    throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+  }
   const missing = getMissingFields(cfg);
   if (missing.length > 0) {
     throw new Error(
@@ -504,8 +565,10 @@ export async function generateWithNonGoogleProvider(
     );
   }
   const req = toNeutralRequest(params);
-  if (cfg.id === 'anthropic') return { text: await generateAnthropic(cfg, req) };
-  if (cfg.id === 'openai' || cfg.id === 'openai_compatible') return { text: await generateOpenAI(cfg, req) };
+  if (cfg.id === 'anthropic') return { text: await generateAnthropic(cfg, req, signal) };
+  if (cfg.id === 'openai' || cfg.id === 'openai_compatible') {
+    return { text: await generateOpenAI(cfg, req, signal) };
+  }
   throw new Error(`Provedor ${cfg.id} deve usar o cliente Google.`);
 }
 
@@ -694,6 +757,14 @@ export async function testProviderConnection(
   id: AIProviderId,
   overrides: CredentialOverrides = {}
 ): Promise<ProviderTestResult> {
+  if (id === 'none') {
+    return {
+      ok: true,
+      provider: 'none',
+      code: 'ok',
+      message: 'Modo sem IA (0 tokens) ativo.',
+    };
+  }
   const cfg = resolveProviderConfig(id, overrides);
   const missing = getMissingFields(cfg);
   if (missing.length > 0) {
@@ -707,4 +778,175 @@ export async function testProviderConnection(
   if (isGoogleProvider(id)) return probeGoogle(cfg);
   if (id === 'anthropic') return probeAnthropic(cfg);
   return probeOpenAILike(cfg);
+}
+
+// ---------------------------------------------------------------------------
+// Local Server Auto-Detection (Ollama & LM Studio — strictly hardcoded loopback)
+// ---------------------------------------------------------------------------
+
+export interface DetectedLocalServer {
+  kind: 'ollama' | 'lmstudio';
+  label: string;
+  baseUrl: string;
+  models: string[];
+}
+
+export interface LocalDetectTargets {
+  ollamaOrigin?: string;
+  lmstudioOrigin?: string;
+}
+
+const LOCAL_DETECT_TIMEOUT_MS = 1_500;
+
+async function probeOllama(origin: string): Promise<DetectedLocalServer | null> {
+  // Prefer Ollama native /api/tags, fallback to /v1/models
+  try {
+    const res = await fetchWithTimeout(
+      joinUrl(origin, 'api/tags'),
+      { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } },
+      LOCAL_DETECT_TIMEOUT_MS
+    );
+    if (res.ok) {
+      const data = (await res.json().catch(() => ({}))) as {
+        models?: Array<{ name?: string; model?: string }>;
+      };
+      const models = (data.models || [])
+        .map((m) => String(m.name || m.model || '').trim())
+        .filter(Boolean);
+      return {
+        kind: 'ollama',
+        label: 'Ollama (Local)',
+        baseUrl: joinUrl(origin, 'v1'),
+        models,
+      };
+    }
+  } catch {
+    /* fallback to /v1/models */
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      joinUrl(origin, 'v1/models'),
+      { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } },
+      LOCAL_DETECT_TIMEOUT_MS
+    );
+    if (res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+      const models = (data.data || []).map((m) => String(m.id || '').trim()).filter(Boolean);
+      return {
+        kind: 'ollama',
+        label: 'Ollama (Local)',
+        baseUrl: joinUrl(origin, 'v1'),
+        models,
+      };
+    }
+  } catch {
+    /* unreachable */
+  }
+  return null;
+}
+
+async function probeLmStudio(origin: string): Promise<DetectedLocalServer | null> {
+  try {
+    const res = await fetchWithTimeout(
+      joinUrl(origin, 'v1/models'),
+      { headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } },
+      LOCAL_DETECT_TIMEOUT_MS
+    );
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+    const models = (data.data || []).map((m) => String(m.id || '').trim()).filter(Boolean);
+    return {
+      kind: 'lmstudio',
+      label: 'LM Studio (Local)',
+      baseUrl: joinUrl(origin, 'v1'),
+      models,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probes only hardcoded loopback addresses for Ollama (127.0.0.1:11434) and
+ * LM Studio (127.0.0.1:1234). Never accepts user-supplied URLs from HTTP requests
+ * (internal override parameter is strictly for automated unit tests).
+ */
+export async function detectLocalServers(
+  testTargets?: LocalDetectTargets
+): Promise<DetectedLocalServer[]> {
+  const ollamaOrigin = testTargets?.ollamaOrigin || 'http://127.0.0.1:11434';
+  const lmstudioOrigin = testTargets?.lmstudioOrigin || 'http://127.0.0.1:1234';
+  const results = await Promise.all([probeOllama(ollamaOrigin), probeLmStudio(lmstudioOrigin)]);
+  return results.filter((item): item is DetectedLocalServer => item !== null);
+}
+
+// ---------------------------------------------------------------------------
+// Provider Model Listing (Catalog + Live Discovery)
+// ---------------------------------------------------------------------------
+
+export interface ProviderModelsResponse {
+  provider: AIProviderId;
+  defaultModel: string;
+  discovered: string[];
+}
+
+export async function listProviderModels(id: AIProviderId): Promise<ProviderModelsResponse> {
+  const cfg = resolveProviderConfig(id);
+  const defaultModel = cfg.model || getDefaultModel(id);
+
+  if (id === 'none') {
+    return { provider: id, defaultModel: '', discovered: [] };
+  }
+
+  let discovered: string[] = [];
+  if (isProviderConfigured(cfg)) {
+    try {
+      if (isGoogleProvider(id)) {
+        const probe = await probeGoogle(cfg);
+        if (probe.ok && probe.availableModels) {
+          discovered = probe.availableModels.filter((m) => m.toLowerCase().startsWith('gemini-'));
+        }
+      } else if (id === 'openai' || id === 'openai_compatible') {
+        const headers: Record<string, string> = { Accept: 'application/json', 'User-Agent': USER_AGENT };
+        if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+        const res = await fetchWithTimeout(joinUrl(cfg.baseUrl, 'models'), { headers }, 5_000);
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+          discovered = (data.data || [])
+            .map((m) => String(m.id || '').trim())
+            .filter(Boolean)
+            .slice(0, 60);
+        }
+      } else if (id === 'anthropic') {
+        const res = await fetchWithTimeout(
+          joinUrl(cfg.baseUrl, 'v1/models'),
+          {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': USER_AGENT,
+              'x-api-key': cfg.apiKey,
+              'anthropic-version': ANTHROPIC_VERSION,
+            },
+          },
+          5_000
+        );
+        if (res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+          discovered = (data.data || [])
+            .map((m) => String(m.id || '').trim())
+            .filter(Boolean)
+            .slice(0, 40);
+        }
+      }
+    } catch {
+      /* non-fatal: fall back to static catalog */
+    }
+  }
+
+  return {
+    provider: id,
+    defaultModel,
+    discovered,
+  };
 }

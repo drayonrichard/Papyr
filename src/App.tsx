@@ -30,7 +30,7 @@ import type {
   CoherenceEvaluation,
   CustomSynthesisView,
   DiscoveredPaper,
-  GeminiModelId,
+  AIModelId,
   MarkdownSourceMode,
   PdfExtractionDiagnostics,
   ProjectDiscoverySession,
@@ -90,6 +90,13 @@ import { AugmentationTableView } from './components/AugmentationTableView';
 import { ExportView } from './components/ExportView';
 import { BackupSettingsView } from './components/BackupSettingsView';
 import { FirstRunOnboardingView } from './components/FirstRunOnboardingView';
+import { ModelPicker } from './components/ModelPicker';
+import {
+  doesModelBelongToProvider,
+  getDefaultModel,
+  normalizeStoredModelId,
+  type AIProviderId,
+} from './data/aiModelCatalog';
 import {
   canonicalDoiKey,
   canonicalTitleKey,
@@ -98,6 +105,7 @@ import {
 import { normalizeKnownOaPdfHref } from './utils/oaUrlNormalizer';
 import { enrichCitationsOpenAlexBrowser } from './utils/browserAcademicFallback';
 import { base64ToBlob } from './utils/zipBuilder';
+import { sleepAbortable } from './utils/batchRunner';
 
 function normalizeBatchConcurrency(raw?: unknown): BatchConcurrency {
   if (raw === 1 || raw === 2 || raw === 3) return raw;
@@ -299,6 +307,7 @@ export default function App() {
     currentTitle: '',
   });
   const cancelRawBatchRef = useRef(false);
+  const rawBatchAbortRef = useRef<AbortController | null>(null);
 
   // Batch queue & synthesis state
   const [isBatchRunning, setIsBatchRunning] = useState(false);
@@ -318,6 +327,7 @@ export default function App() {
     effectiveConcurrency: 2,
   });
   const cancelBatchRef = useRef(false);
+  const analysisBatchAbortRef = useRef<AbortController | null>(null);
 
   // Unified Validator batch state
   const [isValidatingBatch, setIsValidatingBatch] = useState(false);
@@ -337,6 +347,7 @@ export default function App() {
     effectiveConcurrency: 2,
   });
   const cancelValidationBatchRef = useRef(false);
+  const validationBatchAbortRef = useRef<AbortController | null>(null);
 
   // Citation enrichment loading state
   const [isEnrichingCitations, setIsEnrichingCitations] = useState(false);
@@ -430,8 +441,21 @@ export default function App() {
     [activeProjectId]
   );
 
-  // Derived active project settings & refs for async batch workers
-  const selectedModel: GeminiModelId = activeProject.selectedModel || 'gemini-4-hydrogen';
+  // Derived active provider & project settings + refs for async batch workers
+  const activeProvider: AIProviderId = providerStatus?.activeProvider || 'gemini';
+  const aiEnabled: boolean = providerStatus ? providerStatus.aiEnabled !== false && activeProvider !== 'none' : true;
+  const providerDefaultModel: string =
+    normalizeStoredModelId(providerStatus?.defaultModel) ||
+    normalizeStoredModelId(providerStatus?.activeModel) ||
+    getDefaultModel(activeProvider);
+  const normalizedProjectModel: string = normalizeStoredModelId(activeProject.selectedModel);
+  const selectedModel: string =
+    activeProvider === 'none'
+      ? ''
+      : normalizedProjectModel &&
+        doesModelBelongToProvider(activeProvider, normalizedProjectModel)
+      ? normalizedProjectModel
+      : providerDefaultModel;
   const allowModelFallback: boolean = activeProject.allowModelFallback !== false;
   const batchConcurrency: BatchConcurrency = normalizeBatchConcurrency(
     activeProject.batchConcurrency
@@ -447,7 +471,8 @@ export default function App() {
   const validationAutoScrape: boolean = activeProject.validationAutoScrape !== false;
 
   const activeProjectRef = useRef(activeProject);
-  const selectedModelRef = useRef<GeminiModelId>(selectedModel);
+  const aiEnabledRef = useRef<boolean>(aiEnabled);
+  const selectedModelRef = useRef<AIModelId>(selectedModel);
   const allowFallbackRef = useRef<boolean>(allowModelFallback);
   const batchConcurrencyRef = useRef<BatchConcurrency>(batchConcurrency);
   const validationQuestionsRef = useRef<ValidationQuestion[]>(validationQuestions);
@@ -457,6 +482,7 @@ export default function App() {
   const validationAutoScrapeRef = useRef<boolean>(validationAutoScrape);
 
   activeProjectRef.current = activeProject;
+  aiEnabledRef.current = aiEnabled;
   selectedModelRef.current = selectedModel;
   allowFallbackRef.current = allowModelFallback;
   batchConcurrencyRef.current = batchConcurrency;
@@ -471,8 +497,11 @@ export default function App() {
     const onExpired = () => {
       setSessionExpired(true);
       cancelRawBatchRef.current = true;
+      rawBatchAbortRef.current?.abort();
       cancelBatchRef.current = true;
+      analysisBatchAbortRef.current?.abort();
       cancelValidationBatchRef.current = true;
+      validationBatchAbortRef.current?.abort();
     };
     const onActive = () => {
       setSessionExpired(false);
@@ -499,8 +528,11 @@ export default function App() {
 
   const resetRunningQueues = () => {
     cancelRawBatchRef.current = true;
+    rawBatchAbortRef.current?.abort();
     cancelBatchRef.current = true;
+    analysisBatchAbortRef.current?.abort();
     cancelValidationBatchRef.current = true;
+    validationBatchAbortRef.current?.abort();
     workspaceSessionRef.current += 1;
     manualPdfQueueRef.current = [];
     manualPdfActiveIdsRef.current.clear();
@@ -562,6 +594,7 @@ export default function App() {
     researchTopic: string;
     researchObjective: string;
     templateKind: ProjectTemplateKind;
+    selectedModel?: string;
   }) => {
     const created = createResearchProject({
       name: input.name,
@@ -569,6 +602,9 @@ export default function App() {
       researchObjective: input.researchObjective,
       templateKind: input.templateKind,
     });
+    if (input.selectedModel) {
+      created.selectedModel = input.selectedModel;
+    }
     resetRunningQueues();
     setProjects([created]);
     setActiveProjectId(created.id);
@@ -787,7 +823,7 @@ export default function App() {
   );
 
   // Settings handlers
-  const handleModelChange = (model: GeminiModelId) =>
+  const handleModelChange = (model: AIModelId) =>
     updateActiveProject((prev) => ({ ...prev, selectedModel: model }));
   const handleAllowFallbackChange = (allow: boolean) =>
     updateActiveProject((prev) => ({ ...prev, allowModelFallback: allow }));
@@ -1086,34 +1122,37 @@ export default function App() {
       articles: updatedList,
     }));
 
-    // Automatic hybrid selective-page AI refinement for batch PDFs with figures/tables/formulas/corrupted pages
-    const articlesById = new Map(updatedList.map((a) => [a.id, a]));
-    for (const rec of rawRecordsToPersist) {
-      if (rec.hasPdf && rec.pdfBlob && (rec.diagnostics?.visualPagesDetected?.length ?? 0) > 0) {
-        const targetArt = articlesById.get(rec.articleId);
-        if (targetArt) {
-          try {
-            await handleRefineArticleVisualPagesWithAi(targetArt, rec);
-          } catch {
-            // Non-destructive: clean local Markdown remains preserved in IndexedDB
-          }
-        }
-      }
-    }
-
+    // 100% Local-First: PDFs are saved with local Markdown (0 AI calls).
+    // Users can optionally refine specific pages with AI inside the article viewer.
     return { matchedCount, createdCount };
   };
 
   // Stage 2: Pure Raw Article Download (ZERO AI, ZERO section slicing)
   const downloadRawSingle = async (
-    article: ArticleRecord
-  ): Promise<'downloaded' | 'paywall' | 'error'> => {
+    article: ArticleRecord,
+    signal?: AbortSignal
+  ): Promise<'downloaded' | 'paywall' | 'error' | 'cancelled'> => {
     setGlobalError(null);
     const projId = activeProjectRef.current.id;
+    const prevStatus = article.scrapeStatus;
     updateArticle(article.id, {
       scrapeStatus: 'downloading',
       scrapeNote: pick('Baixando artigo bruto completo...', 'Downloading raw full article...'),
     });
+
+    const restoreOnCancel = () => {
+      updateArticle(article.id, {
+        scrapeStatus: article.rawDownloaded
+          ? article.analysis
+            ? 'completed'
+            : 'downloaded'
+          : prevStatus === 'downloading'
+          ? 'pending'
+          : prevStatus,
+        scrapeNote: pick('Download interrompido pelo usuário.', 'Download stopped by user.'),
+      });
+      return 'cancelled' as const;
+    };
 
     try {
       const res = await safeFetchJson<{
@@ -1139,6 +1178,7 @@ export default function App() {
       }>('/api/articles/download-raw', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           title: article.title,
           doi: article.doi,
@@ -1146,6 +1186,10 @@ export default function App() {
           resolvedUrl: article.resolvedUrl,
         }),
       });
+
+      if (signal?.aborted) {
+        return restoreOnCancel();
+      }
 
       const data = res.data;
       if (!res.ok || !data || data.status === 'error') {
@@ -1185,10 +1229,17 @@ export default function App() {
         const chunkSize = 12 * 1024 * 1024;
         const parts: ArrayBuffer[] = [];
         for (let offset = 0; offset < totalSize; offset += chunkSize) {
+          if (signal?.aborted) {
+            return restoreOnCancel();
+          }
           const length = Math.min(chunkSize, totalSize - offset);
           const chunkRes = await safeFetchBinary(
-            `/api/articles/pdf-chunk/${encodeURIComponent(data.pdfToken)}?offset=${offset}&length=${length}`
+            `/api/articles/pdf-chunk/${encodeURIComponent(data.pdfToken)}?offset=${offset}&length=${length}`,
+            { signal }
           );
+          if (signal?.aborted) {
+            return restoreOnCancel();
+          }
           if (!chunkRes.ok || !chunkRes.buffer) {
             throw new Error(chunkRes.error || 'Falha ao transferir bloco do PDF grande.');
           }
@@ -1245,28 +1296,12 @@ export default function App() {
         conclusionText: '',
       });
 
-      // Automatic hybrid selective-page AI refinement: sends ONLY flagged visual/table/formula/corrupted pages
-      const visualPagesCount = data.diagnostics?.visualPagesDetected?.length ?? 0;
-      if (pdfBlob && visualPagesCount > 0) {
-        updateArticle(article.id, {
-          scrapeNote: pick(
-            `PDF salvo. Refinando ${visualPagesCount}/${data.diagnostics?.pageCount || '?'} página(s) visuais (figuras/tabelas/fórmulas) via ${selectedModelRef.current}...`,
-            `PDF saved. Refining ${visualPagesCount}/${data.diagnostics?.pageCount || '?'} visual page(s) (figures/tables/formulas) via ${selectedModelRef.current}...`
-          ),
-        });
-        try {
-          await handleRefineArticleVisualPagesWithAi(article, savedRawRecord, data.pdfToken);
-        } catch (aiErr) {
-          // Non-destructive fallback: local Markdown remains saved and ready
-          const warnMsg = aiErr instanceof Error ? aiErr.message : 'Falha temporária da IA.';
-          updateArticle(article.id, {
-            scrapeNote: `${data.note || 'PDF + Markdown local salvos.'} (${pick('Refino visual adiado', 'Visual refinement deferred')}: ${warnMsg})`,
-          });
-        }
-      }
-
+      // 100% Local-First: keep local Markdown (0 AI tokens); AI refinement is opt-in via RawArticleViewerModal.
       return 'downloaded';
     } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return restoreOnCancel();
+      }
       updateArticle(article.id, {
         scrapeStatus: 'error',
         scrapeNote: err instanceof Error ? err.message : 'Falha ao baixar artigo bruto.',
@@ -1279,6 +1314,9 @@ export default function App() {
     if (ids.length === 0 || isRawBatchRunning) return;
     setGlobalError(null);
     cancelRawBatchRef.current = false;
+    rawBatchAbortRef.current?.abort();
+    const controller = new AbortController();
+    rawBatchAbortRef.current = controller;
     setIsRawBatchRunning(true);
 
     const articleMap = new Map(activeProjectRef.current.articles.map((a) => [a.id, a]));
@@ -1311,14 +1349,31 @@ export default function App() {
 
     syncProgress();
 
+    const sleepAbortable = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (controller.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          controller.signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, ms);
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+
     const workerCount = Math.min(limit, dedupedIds.length);
     const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
       (async () => {
         if (workerIdx > 0) {
-          await new Promise((resolve) => setTimeout(resolve, workerIdx * 250));
+          await sleepAbortable(workerIdx * 250);
         }
 
-        while (!cancelRawBatchRef.current) {
+        while (!cancelRawBatchRef.current && !controller.signal.aborted) {
           const currentIdx = nextIndex;
           if (currentIdx >= dedupedIds.length) break;
           nextIndex += 1;
@@ -1334,25 +1389,30 @@ export default function App() {
           latestTitle = art.title;
           syncProgress();
 
-          await downloadRawSingle(art);
+          await downloadRawSingle(art, controller.signal);
 
           activeCount = Math.max(0, activeCount - 1);
           doneCount += 1;
           syncProgress();
 
-          if (!cancelRawBatchRef.current && nextIndex < dedupedIds.length) {
-            await new Promise((resolve) => setTimeout(resolve, 250));
+          if (!cancelRawBatchRef.current && !controller.signal.aborted && nextIndex < dedupedIds.length) {
+            await sleepAbortable(250);
           }
         }
       })()
     );
 
     await Promise.all(workers);
+    if (rawBatchAbortRef.current === controller) {
+      rawBatchAbortRef.current = null;
+    }
     setIsRawBatchRunning(false);
   };
 
   const handleStopRawDownloadBatch = () => {
     cancelRawBatchRef.current = true;
+    rawBatchAbortRef.current?.abort();
+    setIsRawBatchRunning(false);
   };
 
   // Stage 2: Pure Raw Single PDF Upload (ZERO AI, ZERO section slicing)
@@ -1447,24 +1507,7 @@ export default function App() {
         conclusionText: '',
       });
 
-      // Automatic hybrid selective-page AI refinement for flagged visual/table/formula/corrupted pages
-      const visualPagesCount = res.data.diagnostics?.visualPagesDetected?.length ?? 0;
-      if (visualPagesCount > 0) {
-        updateArticle(article.id, {
-          scrapeNote: pick(
-            `PDF "${file.name}" salvo. Refinando ${visualPagesCount}/${res.data.diagnostics?.pageCount || '?'} página(s) visuais via ${selectedModelRef.current}...`,
-            `PDF "${file.name}" saved. Refining ${visualPagesCount}/${res.data.diagnostics?.pageCount || '?'} visual page(s) via ${selectedModelRef.current}...`
-          ),
-        });
-        try {
-          await handleRefineArticleVisualPagesWithAi(article, savedRawRecord);
-        } catch (aiErr) {
-          const warnMsg = aiErr instanceof Error ? aiErr.message : 'Falha temporária da IA.';
-          updateArticle(article.id, {
-            scrapeNote: `${res.data.note || 'PDF + Markdown local salvos.'} (${pick('Refino visual adiado', 'Visual refinement deferred')}: ${warnMsg})`,
-          });
-        }
-      }
+      // 100% Local-First: manual PDF upload stays 0-AI; user can optionally refine pages in the viewer.
     } catch (err) {
       updateArticle(article.id, {
         scrapeStatus: 'error',
@@ -1473,12 +1516,28 @@ export default function App() {
     }
   };
 
-  // Selective Page-Only Multimodal Refinement: sends ONLY flagged visual/table/formula/corrupted pages
+  // Opt-In Selective Page-Only Multimodal Refinement (triggered explicitly by user in the viewer)
   const handleRefineArticleVisualPagesWithAi = async (
     article: ArticleRecord,
-    rawOverride?: RawArticleRecord,
-    serverPdfToken?: string
+    opts?: {
+      rawOverride?: RawArticleRecord;
+      serverPdfToken?: string;
+      pageNumbers?: number[];
+      signal?: AbortSignal;
+    }
   ): Promise<RawArticleRecord | null> => {
+    const { rawOverride, serverPdfToken, pageNumbers, signal } = opts || {};
+    if (!aiEnabledRef.current) {
+      throw new Error(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações" para refinar fórmulas e figuras via IA.',
+          'No AI Mode active. Configure a provider in "Backup & Settings" to refine formulas and figures via AI.'
+        )
+      );
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const projId = activeProjectRef.current.id;
     const raw = rawOverride || (await getRawArticle(projId, article.id));
     if (!raw || !raw.hasPdf || !raw.pdfBlob) {
@@ -1491,7 +1550,10 @@ export default function App() {
     }
 
     const visualSignals = raw.diagnostics?.visualPagesDetected || [];
-    const targetPageNumbers = visualSignals.map((v) => v.pageNumber);
+    const targetPageNumbers =
+      pageNumbers && pageNumbers.length > 0
+        ? pageNumbers
+        : visualSignals.map((v) => v.pageNumber);
 
     const formData = new FormData();
     if (serverPdfToken) {
@@ -1534,7 +1596,12 @@ export default function App() {
     }>('/api/articles/refine-pdf-pages-ai', {
       method: 'POST',
       body: formData,
+      signal,
     });
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
 
     if (!res.ok || !res.data?.rawMarkdown) {
       throw new Error(
@@ -1578,10 +1645,50 @@ export default function App() {
     return nextRawRecord;
   };
 
+  // Direct zero-token local Markdown edit from the viewer modal
+  const handleSaveEditedRawMarkdown = async (
+    article: ArticleRecord,
+    nextMarkdown: string
+  ): Promise<RawArticleRecord | null> => {
+    const projId = activeProjectRef.current.id;
+    const raw = await getRawArticle(projId, article.id);
+    if (!raw) return null;
+    const cleaned = nextMarkdown.replace(/\r\n/g, '\n');
+    const nextRawRecord: RawArticleRecord = {
+      ...raw,
+      rawText: cleaned,
+      rawTextLength: cleaned.length,
+      rawMarkdown: cleaned,
+      rawMarkdownLength: cleaned.length,
+    };
+    await saveRawArticle(nextRawRecord);
+    updateArticle(article.id, {
+      rawTextLength: cleaned.length,
+      rawMarkdownLength: cleaned.length,
+      scrapeNote: pick(
+        'Markdown editado manualmente e salvo localmente (0 tokens).',
+        'Markdown edited manually and saved locally (0 tokens).'
+      ),
+    });
+    return nextRawRecord;
+  };
+
   // Optional / Corrupted-Font Multimodal PDF -> Markdown Refinement (cached persistently in IndexedDB)
   const handleRefineArticleMarkdownWithAi = async (
-    article: ArticleRecord
+    article: ArticleRecord,
+    signal?: AbortSignal
   ): Promise<RawArticleRecord | null> => {
+    if (!aiEnabledRef.current) {
+      throw new Error(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações" para converter o PDF via IA.',
+          'No AI Mode active. Configure a provider in "Backup & Settings" to convert the PDF via AI.'
+        )
+      );
+    }
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     const projId = activeProjectRef.current.id;
     const raw = await getRawArticle(projId, article.id);
     if (!raw || !raw.hasPdf || !raw.pdfBlob) {
@@ -1616,7 +1723,12 @@ export default function App() {
     }>('/api/articles/pdf-to-markdown-ai', {
       method: 'POST',
       body: formData,
+      signal,
     });
+
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
 
     if (!res.ok || !res.data?.rawMarkdown) {
       throw new Error(
@@ -1716,10 +1828,10 @@ export default function App() {
       raw.hasPdf &&
       Boolean(raw.pdfBlob);
 
-    if (needsMultimodalPdf && raw.pdfBlob) {
+    if (needsMultimodalPdf && raw.pdfBlob && aiEnabledRef.current) {
       const refined =
         (raw.diagnostics?.visualPagesDetected?.length ?? 0) > 0
-          ? await handleRefineArticleVisualPagesWithAi(article, raw)
+          ? await handleRefineArticleVisualPagesWithAi(article, { rawOverride: raw })
           : await handleRefineArticleMarkdownWithAi(article);
       if (!refined) return null;
       const sourceText = resolveLatestMarkdown(refined);
@@ -1928,8 +2040,19 @@ export default function App() {
   const analyzeArticle = async (
     article: ArticleRecord,
     conclusionOverride?: string,
-    useAbstractFallback = false
+    useAbstractFallback = false,
+    signal?: AbortSignal
   ) => {
+    if (!aiEnabledRef.current) {
+      setGlobalError(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para analisar artigos.',
+          'No AI Mode active. Configure a provider in "Backup & Settings › AI Provider" to analyze articles.'
+        )
+      );
+      return;
+    }
+    if (signal?.aborted) return;
     const conclusionText = conclusionOverride ?? article.conclusionText;
     updateArticle(article.id, { scrapeStatus: 'analyzing' });
 
@@ -1938,6 +2061,7 @@ export default function App() {
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           article: {
             title: article.title,
@@ -2183,13 +2307,26 @@ export default function App() {
 
   const handleStopBatch = () => {
     cancelBatchRef.current = true;
+    analysisBatchAbortRef.current?.abort();
+    setIsBatchRunning(false);
   };
 
   // Unified Validator: Questions + Scientific Coherence + Composite Score
   const validateSingleArticle = async (
-    article: ArticleRecord
-  ): Promise<'completed' | 'error'> => {
+    article: ArticleRecord,
+    signal?: AbortSignal
+  ): Promise<'completed' | 'error' | 'cancelled'> => {
     setGlobalError(null);
+    if (!aiEnabledRef.current) {
+      setGlobalError(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para validar artigos.',
+          'No AI Mode active. Configure a provider in "Backup & Settings › AI Provider" to validate articles.'
+        )
+      );
+      return 'error';
+    }
+    if (signal?.aborted) return 'cancelled';
     const questions = validationQuestionsRef.current;
     const criteria = coherenceCriteriaRef.current;
     const defaultFields = validationDefaultFieldsRef.current;
@@ -2230,38 +2367,10 @@ export default function App() {
       let workingMarkdownSource: MarkdownSourceMode | undefined = article.markdownSource;
 
       const projId = activeProjectRef.current.id;
-      let localRaw = await getRawArticle(projId, article.id);
+      const localRaw = await getRawArticle(projId, article.id);
 
-      // Automatic one-time selective page AI recovery if visual/formula/table/corrupted pages were not yet refined
-      if (
-        localRaw &&
-        localRaw.hasPdf &&
-        localRaw.pdfBlob &&
-        localRaw.markdownSource !== 'ai_multimodal' &&
-        localRaw.markdownSource !== 'hybrid_ai'
-      ) {
-        const hasPendingVisualPages = (localRaw.diagnostics?.visualPagesDetected?.length ?? 0) > 0;
-        const isPhysicallyUnreadable =
-          localRaw.diagnostics?.integrityStatus === 'corrupted_encoding' ||
-          localRaw.diagnostics?.integrityStatus === 'scanned_or_empty';
-
-        if (hasPendingVisualPages) {
-          try {
-            const recovered = await handleRefineArticleVisualPagesWithAi(article, localRaw);
-            if (recovered) localRaw = recovered;
-          } catch {
-            // If physically unreadable and selective retry failed, fall back to full multimodal once
-            if (isPhysicallyUnreadable) {
-              const fullRecovered = await handleRefineArticleMarkdownWithAi(article);
-              if (fullRecovered) localRaw = fullRecovered;
-            }
-          }
-        } else if (isPhysicallyUnreadable) {
-          const fullRecovered = await handleRefineArticleMarkdownWithAi(article);
-          if (fullRecovered) localRaw = fullRecovered;
-        }
-      }
-
+      // 100% Local-First: validation uses the locally extracted Markdown directly
+      // without triggering hidden background PDF AI conversions.
       if (localRaw) {
         workingFullMarkdown = localRaw.rawMarkdown || localRaw.rawText || '';
         workingMarkdownSource = localRaw.markdownSource || workingMarkdownSource;
@@ -2320,6 +2429,7 @@ export default function App() {
       }
 
       if (
+        validationAutoScrapeRef.current &&
         needsFullText &&
         !workingFullMarkdown.trim() &&
         (!workingConclusion.trim() || missingAnyRequestedSection) &&
@@ -2339,12 +2449,16 @@ export default function App() {
         }>('/api/articles/scrape', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal,
           body: JSON.stringify({
             title: article.title,
             doi: article.doi,
             url: article.url,
           }),
         });
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
 
         if (scrapeRes.ok && scrapeRes.data) {
           if (scrapeRes.data.status === 'extracted') {
@@ -2382,6 +2496,7 @@ export default function App() {
       }>('/api/articles/validate-unified', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal,
         body: JSON.stringify({
           projectContext: {
             name: proj.name,
@@ -2408,6 +2523,9 @@ export default function App() {
         }),
       });
 
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       if (!valRes.ok || !valRes.data) {
         throw new Error(
           valRes.error ||
@@ -2440,6 +2558,18 @@ export default function App() {
       });
       return 'completed';
     } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        updateArticle(article.id, {
+          questionValidation: article.questionValidation
+            ? {
+                ...article.questionValidation,
+                status: article.questionValidation.validatedAt ? 'completed' : 'idle',
+                errorNote: pick('Validação interrompida pelo usuário.', 'Validation stopped by user.'),
+              }
+            : undefined,
+        });
+        return 'cancelled';
+      }
       updateArticle(article.id, {
         questionValidation: {
           answers: article.questionValidation?.answers || [],
@@ -2458,8 +2588,20 @@ export default function App() {
 
   const handleStartValidationBatch = async (ids: string[]) => {
     if (ids.length === 0 || isValidatingBatch) return;
+    if (!aiEnabledRef.current) {
+      setGlobalError(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para validar artigos em lote.',
+          'No AI Mode active. Configure a provider in "Backup & Settings › AI Provider" to batch-validate articles.'
+        )
+      );
+      return;
+    }
     setGlobalError(null);
     cancelValidationBatchRef.current = false;
+    validationBatchAbortRef.current?.abort();
+    const controller = new AbortController();
+    validationBatchAbortRef.current = controller;
     setIsValidatingBatch(true);
 
     const articleMap = new Map(activeProject.articles.map((a) => [a.id, a]));
@@ -2501,10 +2643,10 @@ export default function App() {
     const workers = Array.from({ length: workerCount }, (_, workerIdx) =>
       (async () => {
         if (workerIdx > 0) {
-          await new Promise((resolve) => setTimeout(resolve, workerIdx * 350));
+          await sleepAbortable(workerIdx * 350, controller.signal);
         }
 
-        while (!cancelValidationBatchRef.current) {
+        while (!cancelValidationBatchRef.current && !controller.signal.aborted) {
           if (workerIdx >= effectiveLimit) break;
           const currentIdx = nextIndex;
           if (currentIdx >= dedupedIds.length) break;
@@ -2521,7 +2663,7 @@ export default function App() {
           latestTitle = art.title;
           syncProgress();
 
-          const outcome = await validateSingleArticle(art);
+          const outcome = await validateSingleArticle(art, controller.signal);
 
           activeCount = Math.max(0, activeCount - 1);
           doneCount += 1;
@@ -2535,22 +2677,28 @@ export default function App() {
 
           if (
             !cancelValidationBatchRef.current &&
+            !controller.signal.aborted &&
             nextIndex < dedupedIds.length &&
             workerIdx < effectiveLimit
           ) {
             const delayMs = outcome === 'error' ? 2200 : effectiveLimit === 1 ? 850 : 500;
-            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            await sleepAbortable(delayMs, controller.signal);
           }
         }
       })()
     );
 
     await Promise.all(workers);
+    if (validationBatchAbortRef.current === controller) {
+      validationBatchAbortRef.current = null;
+    }
     setIsValidatingBatch(false);
   };
 
   const handleStopValidationBatch = () => {
     cancelValidationBatchRef.current = true;
+    validationBatchAbortRef.current?.abort();
+    setIsValidatingBatch(false);
   };
 
   // Manual single-row PDF upload queue
@@ -2637,7 +2785,8 @@ export default function App() {
           scrapeNote: uploadResult.data.note,
           scrapeStatus: article.analysis ? 'completed' : 'pending',
         });
-        return await validateSingleArticle(updatedArticle);
+        const valOutcome = await validateSingleArticle(updatedArticle);
+        return valOutcome === 'completed' ? 'completed' : 'error';
       }
 
       updateArticle(article.id, {
@@ -2750,6 +2899,15 @@ export default function App() {
 
   // Domain-Agnostic Structured Synthesis (McLuhan's Tetrad + Synthesized Points Table)
   const handleRunSynthesis = async () => {
+    if (!aiEnabledRef.current) {
+      setGlobalError(
+        pick(
+          'Modo sem IA ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para executar a síntese.',
+          'No AI Mode active. Configure a provider in "Backup & Settings › AI Provider" to run synthesis.'
+        )
+      );
+      return;
+    }
     const proj = activeProjectRef.current;
     const eligible = proj.articles.filter(
       (a) =>
@@ -3337,7 +3495,58 @@ export default function App() {
             </div>
           </div>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Compact AI Provider & Model Switcher */}
+            <div className="hidden md:flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setActiveSection('backup')}
+                title={pick(
+                  'Alterar provedor de IA nas Configurações',
+                  'Change AI provider in Settings'
+                )}
+                className={`inline-flex items-center gap-1.5 h-8 px-2.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                  activeProvider === 'none'
+                    ? 'bg-[#F1F5F9] border-[#CBD5E1] text-[#475569] hover:bg-[#E2E8F0]'
+                    : providerStatus?.configured
+                    ? 'bg-[#F8FAFC] border-[#CBD5E1] text-[#334155] hover:border-[#1D4ED8] hover:text-[#1D4ED8]'
+                    : 'bg-[#FFFBEB] border-[#FDE68A] text-[#B45309] hover:bg-[#FEF3C7]'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    activeProvider === 'none'
+                      ? 'bg-[#94A3B8]'
+                      : providerStatus?.configured
+                      ? 'bg-[#16A34A]'
+                      : 'bg-[#F59E0B]'
+                  }`}
+                />
+                <span>
+                  {activeProvider === 'gemini'
+                    ? 'Gemini'
+                    : activeProvider === 'vertex'
+                    ? 'Vertex AI'
+                    : activeProvider === 'openai'
+                    ? 'OpenAI'
+                    : activeProvider === 'anthropic'
+                    ? 'Claude'
+                    : activeProvider === 'openai_compatible'
+                    ? pick('Local', 'Local')
+                    : pick('Sem IA', 'No AI')}
+                </span>
+              </button>
+              {activeProvider !== 'none' && (
+                <ModelPicker
+                  provider={activeProvider}
+                  value={selectedModel}
+                  onChange={handleModelChange}
+                  variant="compact"
+                  className="max-w-[230px]"
+                />
+              )}
+            </div>
+
             {activeSection === 'export' ? (
               <button
                 type="button"
@@ -3478,6 +3687,9 @@ export default function App() {
               onChangeResearchContext={handleChangeResearchContext}
               articles={activeProject.articles}
               sourceLabel={activeProject.sourceLabel}
+              activeProvider={activeProvider}
+              aiEnabled={aiEnabled}
+              onOpenAiSettings={() => setActiveSection('backup')}
               selectedModel={selectedModel}
               allowModelFallback={allowModelFallback}
               batchConcurrency={batchConcurrency}
@@ -3614,9 +3826,13 @@ export default function App() {
       <RawArticleViewerModal
         projectId={activeProject.id}
         article={rawViewerArticle}
+        aiEnabled={aiEnabled}
         onClose={() => setRawViewerArticleId(null)}
-        onRefineVisualPagesWithAi={handleRefineArticleVisualPagesWithAi}
-        onRefineMarkdownWithAi={handleRefineArticleMarkdownWithAi}
+        onRefineVisualPagesWithAi={(art, pageNumbers) =>
+          handleRefineArticleVisualPagesWithAi(art, { pageNumbers })
+        }
+        onRefineMarkdownWithAi={(art) => handleRefineArticleMarkdownWithAi(art)}
+        onSaveEditedMarkdown={handleSaveEditedRawMarkdown}
       />
 
       {/* New Project Modal */}

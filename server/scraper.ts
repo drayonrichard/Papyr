@@ -2,6 +2,8 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import * as cheerio from 'cheerio';
 import { convert as convertPdfToMarkdownCore, MAX_FILE_SIZE as PDF2MD_MAX_FILE_SIZE } from '@pdf2md/core';
+import { convertPdfWithLocalDocling } from './doclingClient.ts';
+import { postProcessScientificMarkdown } from './markdownPostProcess.ts';
 import { PDFDocument } from 'pdf-lib';
 import { extractText, getDocumentProxy, getResolvedPDFJS } from 'unpdf';
 import type {
@@ -1789,14 +1791,62 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
 
   const meta = extractPaperMetadataFromPlainText(candidateMarkdown);
 
+  // 4. Optional Level-1 local engine: IBM Docling (docling-serve on 127.0.0.1:5001, 0 tokens).
+  // Transparently skipped in <1.2s when not installed/running.
+  let finalMarkdown = candidateMarkdown;
+  let finalPageMarkdowns = candidatePageMarkdowns;
+  let finalSource: MarkdownSourceMode = 'local_library';
+  let localEngine: 'node_native' | 'docling' = 'node_native';
+
+  const doclingRes = await convertPdfWithLocalDocling(buffer, pageCount);
+  if (doclingRes && doclingRes.markdown.trim().length > 0) {
+    const cleanedDoclingPages = doclingRes.pageMarkdowns.map((pg) => {
+      const stripped = stripAllMarkdownLinks(pg);
+      removedSpuriousLinksCount += stripped.removedCount;
+      return stripped.markdown;
+    });
+    finalPageMarkdowns = cleanedDoclingPages;
+    finalMarkdown = assemblePageMarkdowns(cleanedDoclingPages);
+    finalSource = 'local_docling';
+    localEngine = 'docling';
+  }
+
+  // 5. Deterministic GFM table repair & KaTeX formula validation on every page
+  let totalValidFormulas = 0;
+  let totalInvalidFormulas = 0;
+  finalPageMarkdowns = finalPageMarkdowns.map((pg) => {
+    const rep = postProcessScientificMarkdown(pg);
+    totalValidFormulas += rep.validFormulas;
+    totalInvalidFormulas += rep.invalidFormulas;
+    return rep.markdown;
+  });
+  finalMarkdown = assemblePageMarkdowns(finalPageMarkdowns);
+
+  const finalDiagnostics: PdfExtractionDiagnostics = {
+    ...computeTextIntegrityDiagnostics({
+      pageCount,
+      extractedPages: Math.max(
+        extractedPages,
+        finalPageMarkdowns.filter((t) => t.trim().length > 0).length
+      ),
+      pdfStreamNonWsChars,
+      rawText: finalMarkdown,
+      visualPagesDetected,
+      removedSpuriousLinksCount,
+    }),
+    formulaCount: Math.max(diagnostics.formulaCount || 0, totalValidFormulas + totalInvalidFormulas),
+    invalidFormulaCount: totalInvalidFormulas,
+    localEngine,
+  };
+
   return {
-    rawText: candidateMarkdown,
-    rawTextLength: candidateMarkdown.length,
-    rawMarkdown: candidateMarkdown,
-    rawMarkdownLength: candidateMarkdown.length,
-    pageMarkdowns: candidatePageMarkdowns,
-    markdownSource: 'local_library',
-    diagnostics,
+    rawText: finalMarkdown,
+    rawTextLength: finalMarkdown.length,
+    rawMarkdown: finalMarkdown,
+    rawMarkdownLength: finalMarkdown.length,
+    pageMarkdowns: finalPageMarkdowns,
+    markdownSource: finalSource,
+    diagnostics: finalDiagnostics,
     inferredTitle: meta.inferredTitle,
     inferredAbstract: meta.inferredAbstract,
     inferredDoi: meta.inferredDoi,

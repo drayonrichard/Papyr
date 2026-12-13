@@ -20,7 +20,7 @@ import type {
   ArticleRecord,
   BaseDocumentSpec,
   CustomSynthesisView,
-  GeminiModelId,
+  AIModelId,
   SynthesisBoardBucket,
   SynthesisBoardEntry,
   SynthesisTableColumn,
@@ -37,7 +37,7 @@ interface SynthesisStudioViewProps {
   articles: ArticleRecord[];
   baseDocuments: BaseDocumentSpec[];
   customViews: CustomSynthesisView[];
-  selectedModel: GeminiModelId;
+  selectedModel: AIModelId;
   allowModelFallback: boolean;
   onChangeBaseDocuments: (next: BaseDocumentSpec[]) => void;
   onChangeCustomViews: (next: CustomSynthesisView[]) => void;

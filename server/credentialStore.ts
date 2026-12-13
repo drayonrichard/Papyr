@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isLoopbackHostname } from './localSecurity.ts';
 
 export const SECRET_CREDENTIAL_NAMES = [
   'GEMINI_API_KEY',
@@ -32,6 +33,8 @@ export const SECRET_CREDENTIAL_NAMES = [
 
 export const PLAIN_SETTING_NAMES = [
   'AI_PROVIDER',
+  'GEMINI_MODEL',
+  'VERTEX_MODEL',
   'VERTEX_PROJECT',
   'VERTEX_LOCATION',
   'OPENAI_MODEL',
@@ -40,6 +43,7 @@ export const PLAIN_SETTING_NAMES = [
   'ANTHROPIC_BASE_URL',
   'OPENAI_COMPAT_BASE_URL',
   'OPENAI_COMPAT_MODEL',
+  'DOCLING_BASE_URL',
   'ACADEMIC_API_EMAIL',
 ] as const;
 
@@ -169,6 +173,19 @@ function validateValue(name: CredentialName, value: string): string {
     }
     if (parsed.username || parsed.password) {
       throw new CredentialValidationError(`Não inclua usuário/senha na URL de ${name}.`);
+    }
+    if (name === 'DOCLING_BASE_URL' && !isLoopbackHostname(parsed.hostname)) {
+      throw new CredentialValidationError(
+        'DOCLING_BASE_URL deve apontar apenas para localhost / 127.0.0.1.'
+      );
+    }
+  }
+  if (name.endsWith('_MODEL') && clean) {
+    if (clean.length > 128) {
+      throw new CredentialValidationError(`Nome de modelo muito longo para ${name} (máx. 128 caracteres).`);
+    }
+    if (/\s/.test(clean)) {
+      throw new CredentialValidationError(`O identificador de modelo em ${name} não pode conter espaços.`);
     }
   }
   return clean;

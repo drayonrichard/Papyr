@@ -1,21 +1,45 @@
-import { getApp, getApps, initializeApp } from 'firebase/app';
-import {
-  GoogleAuthProvider,
-  getAuth,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
 import type { DriveBackupFile } from '../types';
 
-const DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const DRIVE_SCOPE =
+  'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile';
 const BACKUP_FOLDER_NAME = 'Papyr Backups';
+const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
+
+interface GisTokenResponse {
+  access_token?: string;
+  error?: string;
+  error_description?: string;
+}
+
+interface GisTokenClient {
+  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+}
+
+interface GoogleIdentityWindow extends Window {
+  google?: {
+    accounts?: {
+      oauth2?: {
+        initTokenClient: (config: {
+          client_id: string;
+          scope: string;
+          callback: (resp: GisTokenResponse) => void;
+          error_callback?: (err: { type?: string; message?: string }) => void;
+        }) => GisTokenClient;
+        revoke?: (token: string, done?: () => void) => void;
+      };
+    };
+  };
+}
 
 // Strictly in-memory OAuth access token — NEVER persisted to localStorage or sessionStorage.
 let memoryDriveAccessToken: string | null = null;
-let currentUser: User | null = null;
+let currentProfile: { email: string | null; displayName: string | null; photoURL: string | null } = {
+  email: null,
+  displayName: null,
+  photoURL: null,
+};
 const authListeners = new Set<(state: DriveAuthState) => void>();
+let gisLoadPromise: Promise<void> | null = null;
 
 export interface DriveAuthState {
   signedIn: boolean;
@@ -25,35 +49,52 @@ export interface DriveAuthState {
   photoURL: string | null;
 }
 
-function hasFirebaseEnvConfig(): boolean {
-  return Boolean(
-    import.meta.env.VITE_FIREBASE_API_KEY?.trim() &&
-      import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim() &&
-      import.meta.env.VITE_FIREBASE_PROJECT_ID?.trim()
-  );
+function getGoogleClientId(): string {
+  return (import.meta.env.VITE_GOOGLE_CLIENT_ID || '').trim();
 }
 
-function getFirebaseAuth() {
-  const apiKey = import.meta.env.VITE_FIREBASE_API_KEY?.trim();
-  const authDomain = import.meta.env.VITE_FIREBASE_AUTH_DOMAIN?.trim();
-  const projectId = import.meta.env.VITE_FIREBASE_PROJECT_ID?.trim();
+export function isGoogleDriveConfigured(): boolean {
+  return getGoogleClientId().length > 0;
+}
 
-  if (!apiKey || !authDomain || !projectId) {
-    throw new Error(
-      'Login OAuth do Google Drive não configurado no .env (VITE_FIREBASE_API_KEY / VITE_FIREBASE_AUTH_DOMAIN / VITE_FIREBASE_PROJECT_ID). Utilize a exportação/importação de arquivo local (.papyr.json.gz).'
-    );
+function loadGoogleIdentityScript(): Promise<void> {
+  if (typeof window === 'undefined') {
+    return Promise.reject(new Error('Google Sign-In is only available in browser environments.'));
   }
+  const win = window as GoogleIdentityWindow;
+  if (win.google?.accounts?.oauth2) {
+    return Promise.resolve();
+  }
+  if (gisLoadPromise) return gisLoadPromise;
 
-  const effectiveConfig = {
-    apiKey,
-    authDomain,
-    projectId,
-    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET?.trim() || undefined,
-    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim() || undefined,
-    appId: import.meta.env.VITE_FIREBASE_APP_ID?.trim() || undefined,
-  };
-  const app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
-  return getAuth(app);
+  gisLoadPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${GIS_SCRIPT_URL}"]`) as HTMLScriptElement | null;
+    if (existing) {
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          gisLoadPromise = null;
+          reject(new Error('Failed to load Google Identity Services script.'));
+        },
+        { once: true }
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = GIS_SCRIPT_URL;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      gisLoadPromise = null;
+      reject(new Error('Failed to load Google Identity Services script.'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return gisLoadPromise;
 }
 
 function emitAuthState() {
@@ -61,37 +102,17 @@ function emitAuthState() {
   authListeners.forEach((cb) => cb(snapshot));
 }
 
-let initializedAuthObserver = false;
-
-function ensureAuthObserver() {
-  if (initializedAuthObserver || typeof window === 'undefined' || !hasFirebaseEnvConfig()) return;
-  initializedAuthObserver = true;
-  try {
-    const auth = getFirebaseAuth();
-    onAuthStateChanged(auth, (user) => {
-      currentUser = user;
-      if (!user) {
-        memoryDriveAccessToken = null;
-      }
-      emitAuthState();
-    });
-  } catch (err) {
-    console.error('Firebase Auth init error:', err);
-  }
-}
-
 export function getDriveAuthState(): DriveAuthState {
   return {
-    signedIn: Boolean(currentUser),
+    signedIn: Boolean(memoryDriveAccessToken),
     hasDriveToken: Boolean(memoryDriveAccessToken),
-    email: currentUser?.email || null,
-    displayName: currentUser?.displayName || null,
-    photoURL: currentUser?.photoURL || null,
+    email: currentProfile.email,
+    displayName: currentProfile.displayName,
+    photoURL: currentProfile.photoURL,
   };
 }
 
 export function subscribeDriveAuth(listener: (state: DriveAuthState) => void): () => void {
-  ensureAuthObserver();
   authListeners.add(listener);
   listener(getDriveAuthState());
   return () => {
@@ -100,34 +121,80 @@ export function subscribeDriveAuth(listener: (state: DriveAuthState) => void): (
 }
 
 export async function signInWithGoogleDrive(): Promise<DriveAuthState> {
-  ensureAuthObserver();
-  const auth = getFirebaseAuth();
-  const provider = new GoogleAuthProvider();
-  provider.addScope(DRIVE_SCOPE);
-  provider.setCustomParameters({ prompt: 'select_account' });
-
-  const result = await signInWithPopup(auth, provider);
-  const credential = GoogleAuthProvider.credentialFromResult(result);
-  memoryDriveAccessToken = credential?.accessToken || null;
-  currentUser = result.user;
-  emitAuthState();
-
-  if (!memoryDriveAccessToken) {
+  const clientId = getGoogleClientId();
+  if (!clientId) {
     throw new Error(
-      'Google Sign-In succeeded, but Drive permission was not granted. Please retry and approve Google Drive file access.'
+      'Backup opcional no Google Drive não configurado (defina VITE_GOOGLE_CLIENT_ID no arquivo .env). Você pode usar normalmente os backups e snapshots locais (.papyr.json.gz).'
     );
   }
 
+  await loadGoogleIdentityScript();
+  const oauth2 = (window as GoogleIdentityWindow).google?.accounts?.oauth2;
+  if (!oauth2) {
+    throw new Error('Google Identity Services OAuth client unavailable in this browser.');
+  }
+
+  const token = await new Promise<string>((resolve, reject) => {
+    const client = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: DRIVE_SCOPE,
+      callback: (resp) => {
+        if (resp.error || !resp.access_token) {
+          reject(
+            new Error(
+              resp.error_description ||
+              resp.error ||
+              'Google Drive permission was not granted. Please retry and approve file access.'
+            )
+          );
+          return;
+        }
+        resolve(resp.access_token);
+      },
+      error_callback: (err) => {
+        reject(new Error(err?.message || err?.type || 'Google Sign-In popup was closed or blocked.'));
+      },
+    });
+    client.requestAccessToken({ prompt: 'select_account' });
+  });
+
+  memoryDriveAccessToken = token;
+
+  // Fetch basic Google account profile for UI display
+  try {
+    const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (profileRes.ok) {
+      const info = (await profileRes.json()) as {
+        email?: string;
+        name?: string;
+        picture?: string;
+      };
+      currentProfile = {
+        email: info.email || null,
+        displayName: info.name || null,
+        photoURL: info.picture || null,
+      };
+    }
+  } catch {
+    // Non-fatal: Drive backup still works even if userinfo fetch fails
+  }
+
+  emitAuthState();
   return getDriveAuthState();
 }
 
 export async function signOutGoogleDrive(): Promise<void> {
+  const token = memoryDriveAccessToken;
   memoryDriveAccessToken = null;
+  currentProfile = { email: null, displayName: null, photoURL: null };
   try {
-    const auth = getFirebaseAuth();
-    await signOut(auth);
+    const revoke = (window as GoogleIdentityWindow).google?.accounts?.oauth2?.revoke;
+    if (token && revoke) {
+      await new Promise<void>((resolve) => revoke(token, () => resolve()));
+    }
   } finally {
-    currentUser = null;
     emitAuthState();
   }
 }
@@ -148,6 +215,7 @@ async function driveFetch(url: string, init: RequestInit = {}): Promise<Response
   const res = await fetch(url, { ...init, headers });
   if (res.status === 401) {
     memoryDriveAccessToken = null;
+    currentProfile = { email: null, displayName: null, photoURL: null };
     emitAuthState();
     throw new Error('Google Drive access token expired. Please click "Sign in with Google" again.');
   }

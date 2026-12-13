@@ -31,6 +31,34 @@ import type {
   SnowballSourceId,
 } from '../types';
 import { safeFetchJson } from '../utils/safeFetch';
+
+const PROVIDERS_STATUS_TTL_MS = 2 * 60_000;
+let cachedProvidersAuthStatus: { data: SearchProvidersAuthStatus; fetchedAt: number } | null = null;
+let inFlightProvidersAuthStatus: Promise<SearchProvidersAuthStatus | null> | null = null;
+
+async function fetchProvidersAuthStatusCached(): Promise<SearchProvidersAuthStatus | null> {
+  if (
+    cachedProvidersAuthStatus &&
+    Date.now() - cachedProvidersAuthStatus.fetchedAt < PROVIDERS_STATUS_TTL_MS
+  ) {
+    return cachedProvidersAuthStatus.data;
+  }
+  if (inFlightProvidersAuthStatus) return inFlightProvidersAuthStatus;
+  inFlightProvidersAuthStatus = safeFetchJson<SearchProvidersAuthStatus>(
+    '/api/search/providers-status'
+  )
+    .then((res) => {
+      if (res.ok && res.data) {
+        cachedProvidersAuthStatus = { data: res.data, fetchedAt: Date.now() };
+        return res.data;
+      }
+      return null;
+    })
+    .finally(() => {
+      inFlightProvidersAuthStatus = null;
+    });
+  return inFlightProvidersAuthStatus;
+}
 import { getCachedSearch, saveCachedSearch } from '../utils/projectDb';
 import { sanitizeExternalHref } from '../utils/sheetParser';
 import { canonicalDoiKey, canonicalTitleKey } from '../utils/paperDedup';
@@ -342,9 +370,8 @@ export const DiscoverySearchPanel: React.FC<DiscoverySearchPanelProps> = ({
   useEffect(() => {
     let active = true;
     void (async () => {
-      const res = await safeFetchJson<SearchProvidersAuthStatus>('/api/search/providers-status');
-      if (!active || !res.ok || !res.data) return;
-      const next = res.data;
+      const next = await fetchProvidersAuthStatusCached();
+      if (!active || !next) return;
       setAuthStatus(next);
       setProviders((prev) => {
         const nextList = prev.filter((id) => {
