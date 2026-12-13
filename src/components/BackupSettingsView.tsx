@@ -1,8 +1,8 @@
-import React from 'react';
-import { Bot, RefreshCw, ShieldCheck } from 'lucide-react';
+import React, { useState } from 'react';
+import { Bot, FileSearch, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ResearchProject } from '../types';
 import type { FullBackupEnvelope } from '../utils/projectDb';
-import type { LocalProviderStatus } from '../utils/safeFetch';
+import { safeFetchJson, type LocalProviderStatus } from '../utils/safeFetch';
 import { AiCredentialsPanel } from './AiCredentialsPanel';
 import { CloudBackupPanel } from './CloudBackupPanel';
 import { useI18n } from '../i18n/I18nContext';
@@ -29,6 +29,27 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   onRestoreAllProjects,
 }) => {
   const { pick } = useI18n();
+  const [doclingChecking, setDoclingChecking] = useState(false);
+  const [doclingStatus, setDoclingStatus] = useState<{
+    available: boolean;
+    baseUrl: string | null;
+  } | null>(null);
+
+  const handleCheckDocling = async () => {
+    setDoclingChecking(true);
+    try {
+      const res = await safeFetchJson<{ available?: boolean; baseUrl?: string | null }>(
+        '/api/pdf/docling/detect',
+        { method: 'POST' }
+      );
+      setDoclingStatus({
+        available: Boolean(res.ok && res.data?.available),
+        baseUrl: res.data?.baseUrl ?? null,
+      });
+    } finally {
+      setDoclingChecking(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -95,49 +116,85 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
         onRestoreAllProjects={onRestoreAllProjects}
       />
 
-      {/* Compact Local Server Session Status Strip */}
-      <section className="bg-white border border-[#E2E8F0] rounded-lg px-5 py-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#64748B]">
-          <ShieldCheck className="w-4 h-4 text-[#1D4ED8] shrink-0" />
-          <span className="font-medium text-[#0F172A]">
-            {pick('Sessão & Servidor IA:', 'Session & AI Server:')}
-          </span>
-          <span
-            className={
-              providerStatus?.activeProvider === 'none'
-                ? 'text-[#475569] font-medium'
-                : providerStatus?.configured
-                ? 'text-[#15803D] font-medium'
-                : 'text-[#B45309] font-medium'
-            }
+      {/* Compact Local Server & PDF Engine Status Strip */}
+      <section className="bg-white border border-[#E2E8F0] rounded-lg px-5 py-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#64748B]">
+            <ShieldCheck className="w-4 h-4 text-[#1D4ED8] shrink-0" />
+            <span className="font-medium text-[#0F172A]">
+              {pick('Sessão & Servidor IA:', 'Session & AI Server:')}
+            </span>
+            <span
+              className={
+                providerStatus?.activeProvider === 'none'
+                  ? 'text-[#475569] font-medium'
+                  : providerStatus?.configured
+                  ? 'text-[#15803D] font-medium'
+                  : 'text-[#B45309] font-medium'
+              }
+            >
+              {providerStatus
+                ? providerStatus.activeProvider === 'none'
+                  ? pick('Modo sem IA (0 tokens) ativo', 'No AI Mode (0 tokens) active')
+                  : providerStatus.configured
+                  ? `${providerStatus.activeProviderLabel}${providerStatus.defaultModel ? ` (${providerStatus.defaultModel})` : ''}`
+                  : pick(
+                      `${providerStatus.activeProviderLabel} sem credencial configurada`,
+                      `${providerStatus.activeProviderLabel} missing credentials`
+                    )
+                : pick('Verificando...', 'Checking...')}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {localSessionActive
+                ? pick('Sessão em memória ativa', 'In-memory session active')
+                : pick('Sessão aguardando renovação', 'Session awaiting renewal')}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void onRenewLocalSession()}
+            disabled={isRenewingSession}
+            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
           >
-            {providerStatus
-              ? providerStatus.activeProvider === 'none'
-                ? pick('Modo sem IA (0 tokens) ativo', 'No AI Mode (0 tokens) active')
-                : providerStatus.configured
-                ? `${providerStatus.activeProviderLabel}${providerStatus.defaultModel ? ` (${providerStatus.defaultModel})` : ''}`
-                : pick(
-                    `${providerStatus.activeProviderLabel} sem credencial configurada`,
-                    `${providerStatus.activeProviderLabel} missing credentials`
-                  )
-              : pick('Verificando...', 'Checking...')}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span>
-            {localSessionActive
-              ? pick('Sessão em memória ativa', 'In-memory session active')
-              : pick('Sessão aguardando renovação', 'Session awaiting renewal')}
-          </span>
+            <RefreshCw className={`w-3.5 h-3.5 ${isRenewingSession ? 'animate-spin' : ''}`} />
+            {pick('Renovar Sessão', 'Renew Session')}
+          </button>
         </div>
-        <button
-          type="button"
-          onClick={() => void onRenewLocalSession()}
-          disabled={isRenewingSession}
-          className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isRenewingSession ? 'animate-spin' : ''}`} />
-          {pick('Renovar Sessão', 'Renew Session')}
-        </button>
+
+        <div className="pt-3 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#64748B]">
+            <FileSearch className="w-4 h-4 text-[#059669] shrink-0" />
+            <span className="font-medium text-[#0F172A]">
+              {pick('Motor Local PDF → .MD:', 'Local PDF → .MD Engine:')}
+            </span>
+            <span>
+              {doclingStatus === null
+                ? pick(
+                    'Node.js nativo + KaTeX (IBM Docling opcional em 127.0.0.1:5001)',
+                    'Native Node.js + KaTeX (optional IBM Docling on 127.0.0.1:5001)'
+                  )
+                : doclingStatus.available
+                ? pick(
+                    `IBM Docling ativo em ${doclingStatus.baseUrl || '127.0.0.1:5001'} (0 tokens)`,
+                    `IBM Docling active at ${doclingStatus.baseUrl || '127.0.0.1:5001'} (0 tokens)`
+                  )
+                : pick(
+                    'Docling não detectado em 127.0.0.1:5001 — usando extrator Node.js nativo + KaTeX',
+                    'Docling not detected on 127.0.0.1:5001 — using native Node.js + KaTeX extractor'
+                  )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCheckDocling()}
+            disabled={doclingChecking}
+            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#059669] bg-[#ECFDF5] border border-[#A7F3D0] rounded-md hover:bg-[#D1FAE5] disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${doclingChecking ? 'animate-spin' : ''}`} />
+            {pick('Verificar IBM Docling Local', 'Check Local IBM Docling')}
+          </button>
+        </div>
       </section>
     </div>
   );

@@ -1620,66 +1620,6 @@ app.post('/api/synthesis/update', async (req, res) => {
   }
 });
 
-// 7. Generic Article Question Validator (Q1, Q2, Qn... across user-selected 0..6 sections)
-app.post('/api/articles/validate-questions', async (req, res) => {
-  try {
-    const article = req.body?.article;
-    const rawQuestions = Array.isArray(req.body?.questions)
-      ? (req.body.questions as ValidationQuestion[])
-      : [];
-    const defaultFields = Array.isArray(req.body?.defaultFields)
-      ? (req.body.defaultFields as ValidationFieldKey[])
-      : [];
-
-    if (!article || typeof article !== 'object') {
-      return res.status(400).json({ error: 'Dados do artigo ausentes para validação.' });
-    }
-
-    const activeQuestions = rawQuestions
-      .filter((q) => q && q.enabled && typeof q.text === 'string' && q.text.trim().length > 0)
-      .slice(0, MAX_VALIDATION_QUESTIONS);
-    if (activeQuestions.length === 0) {
-      return res.status(400).json({
-        error: 'Cadastre e ative pelo menos uma pergunta no validador antes de executar.',
-      });
-    }
-
-    const model = normalizeRequestedModel(req.body?.model);
-    const allowFallback = req.body?.allowFallback !== false;
-
-    const result = await getActiveAIProvider().validateArticleQuestions(
-      {
-        article: {
-          title: article.title ? String(article.title) : '',
-          abstract: article.abstract ? String(article.abstract) : '',
-          keywords: article.keywords ? String(article.keywords) : '',
-          introductionText: article.introductionText ? String(article.introductionText) : '',
-          methodologyText: article.methodologyText ? String(article.methodologyText) : '',
-          resultsText: article.resultsText ? String(article.resultsText) : '',
-          resumeText: article.resumeText
-            ? String(article.resumeText)
-            : article.analysisSummary
-            ? String(article.analysisSummary)
-            : '',
-          conclusionText: article.conclusionText ? String(article.conclusionText) : '',
-        },
-        questions: activeQuestions,
-        defaultFields,
-      },
-      { model, allowFallback, signal: createResponseAbortSignal(res) }
-    );
-
-    return res.json(result);
-  } catch (err) {
-    return sendGeminiRouteError(
-      res,
-      'Validate questions error',
-      err,
-      'Erro ao validar perguntas do artigo com Gemini.'
-    );
-  }
-});
-
 // 8. Multi-Aggregator Open Academic Search (OpenAlex, Crossref, OpenAIRE, HAL, arXiv, CORE, Semantic Scholar)
 const ALLOWED_PROVIDERS = new Set<SearchProviderId>([
   'openalex',

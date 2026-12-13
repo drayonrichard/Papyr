@@ -30,9 +30,7 @@ const ONBOARDING_PROVIDERS: AIProviderId[] = [
 interface FirstRunOnboardingViewProps {
   providerStatus: LocalProviderStatus | null;
   localSessionActive: boolean;
-  isRenewingSession: boolean;
   onProviderStatusChange: (status: LocalProviderStatus) => void;
-  onVerifyAndUnlockGemini: () => Promise<{ ok: boolean; configured: boolean }>;
   onCreateFirstProject: (input: {
     name: string;
     researchTopic: string;

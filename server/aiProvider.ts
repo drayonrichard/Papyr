@@ -1,17 +1,14 @@
-import type { ArticleAnalysis, ArticleRecord, QuestionValidationAnswer, ValidationFieldKey } from '../src/types.ts';
+import type { ArticleAnalysis, ArticleRecord } from '../src/types.ts';
 import {
   analyzeArticleConclusionEnglish,
   extractConclusionFromPdfWithGemini,
   extractMissingSectionsFromMarkdownWithGemini,
   synthesizeTetradAndTable,
-  validateArticleQuestions,
   type GeminiExecutionOptions,
   type MissingSectionsAiInput,
   type MissingSectionsAiResult,
-  type ModelUsedLabel,
   type StructuredSynthesisContext,
   type SynthesisResponse,
-  type ValidateArticleQuestionsInput,
 } from './gemini.ts';
 import { getCredentialSource } from './credentialStore.ts';
 import {
@@ -64,14 +61,6 @@ export interface AIProviderAdapter {
     analyzedArticles: ArticleRecord[],
     options?: GeminiExecutionOptions & StructuredSynthesisContext
   ): Promise<SynthesisResponse>;
-  validateArticleQuestions(
-    input: ValidateArticleQuestionsInput,
-    options?: GeminiExecutionOptions
-  ): Promise<{
-    answers: QuestionValidationAnswer[];
-    fieldsEvaluated: ValidationFieldKey[];
-    modelUsed: ModelUsedLabel;
-  }>;
 }
 
 function resolveAuthMode(provider: AIProviderId, configured: boolean): AuthMode {
@@ -114,7 +103,6 @@ export function getActiveAIProvider(): AIProviderAdapter {
     extractMissingSectionsFromMarkdown: extractMissingSectionsFromMarkdownWithGemini,
     analyzeArticleConclusion: analyzeArticleConclusionEnglish,
     synthesizeTetradAndTable,
-    validateArticleQuestions,
   };
 }
 

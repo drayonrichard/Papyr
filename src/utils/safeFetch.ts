@@ -228,7 +228,6 @@ function isAiMutationEndpoint(input: RequestInfo | URL, init?: RequestInit): boo
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
   return (
     urlStr.includes('/api/articles/validate-unified') ||
-    urlStr.includes('/api/articles/validate-questions') ||
     urlStr.includes('/api/articles/analyze') ||
     urlStr.includes('/api/articles/refine-pdf-pages-ai') ||
     urlStr.includes('/api/articles/pdf-to-markdown-ai') ||
