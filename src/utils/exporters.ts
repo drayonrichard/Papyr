@@ -1,16 +1,15 @@
 import {
-  ALL_GEMINI_MODEL_IDS,
   type ArticleRecord,
   type CoherenceCriterion,
   type CustomSynthesisView,
   type DiscussionScope,
-  type GeminiModelId,
   type ResearchProject,
   type ResearchWorkspaceState,
   type TetradQuadrant,
   type ValidationQuestion,
   type ValidationVerdict,
 } from '../types';
+import { getDefaultModel, normalizeStoredModelId } from '../data/aiModelCatalog';
 import { BASELINE_AUGMENTATION_TABLE, BASELINE_TETRAD, TETRAD_QUADRANT_META } from '../data/baseline';
 import {
   createDefaultValidationQuestions,
@@ -703,11 +702,7 @@ export function generateWorkspaceBackupJson(state: ResearchWorkspaceState): stri
       sourceLabel: state.sourceLabel || '',
       spreadsheetId: state.spreadsheetId,
       selectedSheet: state.selectedSheet,
-      selectedModel:
-        state.selectedModel &&
-        (ALL_GEMINI_MODEL_IDS as readonly string[]).includes(state.selectedModel)
-          ? state.selectedModel
-          : 'gemini-4-hydrogen',
+      selectedModel: normalizeStoredModelId(state.selectedModel) || getDefaultModel('gemini'),
       allowModelFallback: state.allowModelFallback !== false,
       batchConcurrency:
         state.batchConcurrency === 1 || state.batchConcurrency === 3 ? state.batchConcurrency : 2,
@@ -852,12 +847,7 @@ export function parseAndValidateWorkspaceBackup(
         ? rawWorkspace.selectedSheet.slice(0, 150)
         : undefined,
     selectedModel:
-      rawWorkspace.selectedModel === 'gemini-3.1-flash-lite'
-        ? 'gemini-3.5-flash-lite'
-        : typeof rawWorkspace.selectedModel === 'string' &&
-          (ALL_GEMINI_MODEL_IDS as readonly string[]).includes(rawWorkspace.selectedModel)
-        ? (rawWorkspace.selectedModel as GeminiModelId)
-        : 'gemini-4-hydrogen',
+      normalizeStoredModelId(rawWorkspace.selectedModel) || getDefaultModel('gemini'),
     allowModelFallback: rawWorkspace.allowModelFallback !== false,
     batchConcurrency:
       rawWorkspace.batchConcurrency === 1 || rawWorkspace.batchConcurrency === 3

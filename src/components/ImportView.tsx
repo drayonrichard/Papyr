@@ -21,7 +21,7 @@ import type {
   ColumnFilterOperator,
   ColumnFilterRule,
   DiscoveredPaper,
-  GeminiModelId,
+  AIModelId,
   IndexedSheetRow,
   ProjectDiscoverySession,
   SheetColumnMapping,
@@ -37,6 +37,7 @@ import {
 } from '../utils/sheetParser';
 import { safeFetchJson } from '../utils/safeFetch';
 import { useI18n } from '../i18n/I18nContext';
+import { getDefaultModel } from '../data/aiModelCatalog';
 import { DiscoverySearchPanel } from './DiscoverySearchPanel';
 import {
   BatchPdfImportPanel,
@@ -51,7 +52,7 @@ interface ImportViewProps {
   initialDiscoverySession?: ProjectDiscoverySession;
   onPersistDiscoverySession?: (session: ProjectDiscoverySession) => void;
   onGoToDownloadStep?: () => void;
-  selectedModel?: GeminiModelId;
+  selectedModel?: AIModelId;
   allowModelFallback?: boolean;
   defaultTab?: 'discovery' | 'public_sheets' | 'csv' | 'batch_pdf';
   onImportArticles: (
@@ -105,7 +106,7 @@ export const ImportView: React.FC<ImportViewProps> = ({
   initialDiscoverySession,
   onPersistDiscoverySession,
   onGoToDownloadStep,
-  selectedModel = 'gemini-4-hydrogen',
+  selectedModel = getDefaultModel('gemini'),
   allowModelFallback = true,
   defaultTab = 'discovery',
   onImportArticles,

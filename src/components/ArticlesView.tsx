@@ -1,15 +1,16 @@
 import React from 'react';
 import { FileSpreadsheet } from 'lucide-react';
 import type {
+  AIModelId,
   ArticleRecord,
   BatchConcurrency,
   CoherenceCriterion,
-  GeminiModelId,
   ProjectTemplateKind,
   ScoringWeights,
   ValidationFieldKey,
   ValidationQuestion,
 } from '../types';
+import type { AIProviderId } from '../data/aiModelCatalog';
 import { QuestionValidatorView } from './QuestionValidatorView';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -20,10 +21,13 @@ interface ArticlesViewProps {
   onChangeResearchContext?: (patch: { researchTopic?: string; researchObjective?: string }) => void;
   articles: ArticleRecord[];
   sourceLabel: string;
-  selectedModel: GeminiModelId;
+  activeProvider: AIProviderId;
+  aiEnabled: boolean;
+  onOpenAiSettings?: () => void;
+  selectedModel: AIModelId;
   allowModelFallback: boolean;
   batchConcurrency: BatchConcurrency;
-  onChangeModel: (model: GeminiModelId) => void;
+  onChangeModel: (model: AIModelId) => void;
   onChangeAllowFallback: (allow: boolean) => void;
   onChangeBatchConcurrency: (concurrency: BatchConcurrency) => void;
   isSynthesizing: boolean;
@@ -39,12 +43,10 @@ interface ArticlesViewProps {
   coherenceCriteria: CoherenceCriterion[];
   scoringWeights: ScoringWeights;
   validationDefaultFields: ValidationFieldKey[];
-  validationAutoScrape: boolean;
   onChangeValidationQuestions: (next: ValidationQuestion[]) => void;
   onChangeCoherenceCriteria: (next: CoherenceCriterion[]) => void;
   onChangeScoringWeights: (next: ScoringWeights) => void;
   onChangeValidationDefaultFields: (next: ValidationFieldKey[]) => void;
-  onChangeValidationAutoScrape: (next: boolean) => void;
   isEnrichingCitations?: boolean;
   onEnrichCitations?: () => void;
   isValidatingBatch: boolean;
@@ -68,6 +70,9 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
   onChangeResearchContext,
   articles,
   sourceLabel,
+  activeProvider,
+  aiEnabled,
+  onOpenAiSettings,
   selectedModel,
   allowModelFallback,
   batchConcurrency,
@@ -86,12 +91,10 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
   coherenceCriteria,
   scoringWeights,
   validationDefaultFields,
-  validationAutoScrape,
   onChangeValidationQuestions,
   onChangeCoherenceCriteria,
   onChangeScoringWeights,
   onChangeValidationDefaultFields,
-  onChangeValidationAutoScrape,
   isEnrichingCitations,
   onEnrichCitations,
   isValidatingBatch,
@@ -134,6 +137,9 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
       researchTopic={researchTopic}
       researchObjective={researchObjective}
       onChangeResearchContext={onChangeResearchContext}
+      activeProvider={activeProvider}
+      aiEnabled={aiEnabled}
+      onOpenAiSettings={onOpenAiSettings}
       selectedModel={selectedModel}
       allowModelFallback={allowModelFallback}
       batchConcurrency={batchConcurrency}
@@ -150,12 +156,10 @@ export const ArticlesView: React.FC<ArticlesViewProps> = ({
       coherenceCriteria={coherenceCriteria}
       scoringWeights={scoringWeights}
       defaultFields={validationDefaultFields}
-      autoScrape={validationAutoScrape}
       onChangeQuestions={onChangeValidationQuestions}
       onChangeCoherenceCriteria={onChangeCoherenceCriteria}
       onChangeScoringWeights={onChangeScoringWeights}
       onChangeDefaultFields={onChangeValidationDefaultFields}
-      onChangeAutoScrape={onChangeValidationAutoScrape}
       isEnrichingCitations={isEnrichingCitations}
       onEnrichCitations={onEnrichCitations}
       isValidatingBatch={isValidatingBatch}

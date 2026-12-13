@@ -29,7 +29,7 @@ import {
   convertSinglePdfPageToMarkdownWithGemini,
   extractFrameworkFromBasePdf,
   GeminiServiceError,
-  normalizeGeminiModel,
+  normalizeRequestedModel,
   synthesizeCustomView,
   validateArticleUnified,
 } from './server/gemini.ts';
@@ -41,6 +41,8 @@ import {
   searchAcademicPapers,
   verifyProviderApiKey,
 } from './server/academicSearch.ts';
+import { probeDoclingServer } from './server/doclingClient.ts';
+import { evaluateAiPageReplacement } from './server/markdownPostProcess.ts';
 import { getActiveAIProvider, getAIProviderStatus } from './server/aiProvider.ts';
 import {
   CredentialValidationError,
@@ -54,8 +56,13 @@ import {
   type CredentialPublicInfo,
 } from './server/credentialStore.ts';
 import {
+  detectLocalServers,
+  getActiveProviderConfig,
   getActiveProviderId,
+  isAIEnabled,
   isAIProviderId,
+  listProviderModels,
+  providerSupportsPdfInput,
   testProviderConnection,
   type CredentialOverrides,
 } from './server/llmProviders.ts';
@@ -184,12 +191,29 @@ function safeApiErrorStatus(status: number): number {
   return status;
 }
 
+function createResponseAbortSignal(res: express.Response): AbortSignal {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  };
+  res.once('close', onClose);
+  res.once('finish', () => {
+    res.off('close', onClose);
+  });
+  return controller.signal;
+}
+
 function sendGeminiRouteError(
   res: express.Response,
   label: string,
   err: unknown,
   fallbackMessage: string
 ) {
+  if (res.writableEnded || res.destroyed || (err instanceof Error && err.name === 'AbortError')) {
+    return res.end();
+  }
   const message = err instanceof Error && err.message ? err.message : fallbackMessage;
   if (err instanceof GeminiServiceError && err.isTransient) {
     console.warn(`[${label}] Transient Gemini upstream error (${err.statusCode}): ${message}`);
@@ -197,7 +221,10 @@ function sendGeminiRouteError(
   }
   console.error(`${label}:`, err);
   const status = err instanceof GeminiServiceError ? safeApiErrorStatus(err.statusCode) : 500;
-  return res.status(status).json({ error: message });
+  return res.status(status).json({
+    error: message,
+    ...(status === 409 ? { code: 'ai_disabled' } : {}),
+  });
 }
 
 // Baseline defensive HTTP headers
@@ -359,6 +386,8 @@ app.get('/api/session/status', requireSameOriginAndHeader, (req, res) => {
 
 // Protect all operational API endpoints below with local session + rate limiting
 app.use('/api/credentials', requireLocalSession, apiRateLimiter);
+app.use('/api/ai', requireLocalSession, apiRateLimiter);
+app.use('/api/pdf', requireLocalSession, apiRateLimiter);
 app.use('/api/sheets', requireLocalSession, apiRateLimiter);
 app.use('/api/search', requireLocalSession, apiRateLimiter);
 app.use('/api/articles', requireLocalSession, apiRateLimiter);
@@ -444,6 +473,47 @@ app.post('/api/credentials/test', async (req, res) => {
   } catch (err) {
     console.error('Credential test failed:', err instanceof Error ? err.message : 'unknown error');
     return res.status(500).json({ error: 'Falha ao testar a credencial com o provedor selecionado.' });
+  }
+});
+
+// Lists catalog + live-discovered models for the active or requested AI provider
+app.get('/api/ai/models', async (req, res) => {
+  try {
+    const rawProvider = typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : '';
+    const providerId = rawProvider
+      ? isAIProviderId(rawProvider)
+        ? rawProvider
+        : null
+      : getActiveProviderId();
+    if (!providerId) {
+      return res.status(400).json({ error: 'Provedor de IA inválido.' });
+    }
+    const payload = await listProviderModels(providerId);
+    return res.json(payload);
+  } catch (err) {
+    console.error('Failed to list AI models:', err instanceof Error ? err.message : 'unknown error');
+    return res.status(500).json({ error: 'Não foi possível listar os modelos do provedor.' });
+  }
+});
+
+// Auto-detects local OpenAI-compatible servers (strictly hardcoded loopback: Ollama & LM Studio)
+app.post('/api/ai/local/detect', async (_req, res) => {
+  try {
+    const servers = await detectLocalServers();
+    return res.json({ servers });
+  } catch (err) {
+    console.error('Local server auto-detection failed:', err instanceof Error ? err.message : 'unknown error');
+    return res.status(500).json({ error: 'Falha ao detectar servidores locais de IA.' });
+  }
+});
+
+// Detects optional local IBM Docling server (loopback 127.0.0.1:5001)
+app.post('/api/pdf/docling/detect', async (_req, res) => {
+  try {
+    const status = await probeDoclingServer({ forceRefresh: true });
+    return res.json(status);
+  } catch {
+    return res.json({ available: false, baseUrl: null });
   }
 });
 
@@ -911,7 +981,7 @@ app.post('/api/articles/refine-pdf-pages-ai', upload.single('pdf'), async (req, 
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== 'false';
 
     let requestedPages: number[] = [];
@@ -973,9 +1043,17 @@ app.post('/api/articles/refine-pdf-pages-ai', upload.single('pdf'), async (req, 
       new Set(requestedPages.filter((n) => n >= 1 && n <= Math.max(totalPages, 1)))
     ).sort((a, b) => a - b);
 
-    if (uniquePages.length === 0) {
+    const activeProviderCfg = getActiveProviderConfig();
+    const canRunPdfAi = isAIEnabled(activeProviderCfg) && providerSupportsPdfInput(activeProviderCfg.id);
+
+    if (uniquePages.length === 0 || !canRunPdfAi) {
       const fallbackMd = assemblePageMarkdowns(existingPageMarkdowns);
       const structure = computeMarkdownStructureStats(fallbackMd);
+      const skipNote = !isAIEnabled(activeProviderCfg)
+        ? 'Modo sem IA ativo — mantido Markdown 100% local (0 tokens).'
+        : !providerSupportsPdfInput(activeProviderCfg.id)
+        ? 'Provedor local (Ollama / LM Studio) não aceita PDF multimodal diretamente — mantido Markdown 100% local.'
+        : 'Nenhuma página com figuras, tabelas complexas, fórmulas ou fontes corrompidas foi detectada — mantido 100% local (0 tokens).';
       return res.json({
         rawText: fallbackMd,
         rawTextLength: fallbackMd.length,
@@ -996,12 +1074,17 @@ app.post('/api/articles/refine-pdf-pages-ai', upload.single('pdf'), async (req, 
           headingCount: structure.headingCount,
           tableRowCount: structure.tableRowCount,
           formulaCount: structure.formulaCount,
-          visualPagesDetected: [],
+          visualPagesDetected: existingVisualSignals,
           aiRefinedPages: [],
         },
-        note: 'Nenhuma página com figuras, tabelas complexas, fórmulas ou fontes corrompidas foi detectada — mantido 100% local (0 tokens).',
+        note: skipNote,
       });
     }
+
+    const signal = createResponseAbortSignal(res);
+    const pageLoopController = new AbortController();
+    const onClientAbort = () => pageLoopController.abort();
+    signal.addEventListener('abort', onClientAbort, { once: true });
 
     const reasonsByPage: Record<number, string[]> = {};
     for (const sig of existingVisualSignals) {
@@ -1020,42 +1103,79 @@ app.post('/api/articles/refine-pdf-pages-ai', upload.single('pdf'), async (req, 
 
     let cursor = 0;
     const worker = async () => {
-      while (true) {
+      while (!pageLoopController.signal.aborted) {
         const idx = cursor++;
         if (idx >= uniquePages.length) return;
         const pageNum = uniquePages[idx];
         try {
           // Slice strictly 1 physical page so LaTeX & page mapping are 100% exact (zero JSON escaping!)
+          const targetIdx = pageNum - 1;
+          const localPageDraft = targetIdx >= 0 && targetIdx < mergedPages.length ? mergedPages[targetIdx] : '';
           const { pdfBuffer: singlePagePdf } = await slicePdfPages(pdfBuffer, [pageNum]);
+          if (pageLoopController.signal.aborted) return;
           const { markdown: rawPageMd, modelUsed } =
             await convertSinglePdfPageToMarkdownWithGemini(
               singlePagePdf.toString('base64'),
               pageNum,
               reasonsByPage[pageNum] || [],
-              { model, allowFallback }
+              { model, allowFallback, signal: pageLoopController.signal },
+              localPageDraft
             );
+          if (pageLoopController.signal.aborted) return;
           lastModelUsed = modelUsed;
-          const normalizedMath = normalizeLatexDelimiters(rawPageMd);
-          const { markdown: cleanPageMd, removedCount } = stripAllMarkdownLinks(normalizedMath);
+          const { markdown: unlinkedPageMd, removedCount } = stripAllMarkdownLinks(rawPageMd);
           extraLinksRemoved += removedCount;
-          const targetIdx = pageNum - 1;
-          if (targetIdx >= 0 && targetIdx < mergedPages.length && cleanPageMd.trim().length > 0) {
-            mergedPages[targetIdx] = cleanPageMd.trim();
+          const evaluated = evaluateAiPageReplacement({
+            localPageMd: localPageDraft,
+            rawAiPageMd: unlinkedPageMd,
+          });
+          if (!evaluated.accepted) {
+            failedPages.push(pageNum);
+            console.warn(
+              `[Selective Page AI] Rejected page ${pageNum} replacement (${evaluated.reason}); keeping local Markdown.`
+            );
+            continue;
+          }
+          if (targetIdx >= 0 && targetIdx < mergedPages.length && evaluated.markdown.trim().length > 0) {
+            mergedPages[targetIdx] = evaluated.markdown.trim();
             refinedPagesSet.add(pageNum);
           }
         } catch (pageErr) {
+          if (pageLoopController.signal.aborted || (pageErr instanceof Error && pageErr.name === 'AbortError')) {
+            return;
+          }
           failedPages.push(pageNum);
           if (!firstFatalError) firstFatalError = pageErr;
           console.warn(
             `[Selective Page AI] Failed page ${pageNum} (keeping local Markdown for this page):`,
             pageErr instanceof Error ? pageErr.message : pageErr
           );
+          // Abort remaining pages immediately on non-transient auth/model errors (401/403/404/409)
+          if (
+            pageErr instanceof GeminiServiceError &&
+            !pageErr.isTransient &&
+            (pageErr.statusCode === 401 ||
+              pageErr.statusCode === 403 ||
+              pageErr.statusCode === 404 ||
+              pageErr.statusCode === 409)
+          ) {
+            pageLoopController.abort();
+            return;
+          }
         }
       }
     };
 
     const workerCount = Math.min(CONCURRENCY, uniquePages.length);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    try {
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    } finally {
+      signal.removeEventListener('abort', onClientAbort);
+    }
+
+    if (signal.aborted) {
+      return res.end();
+    }
 
     if (refinedPagesSet.size === 0 && firstFatalError) {
       throw firstFatalError;
@@ -1137,16 +1257,18 @@ app.post('/api/articles/pdf-to-markdown-ai', upload.single('pdf'), async (req, r
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== 'false';
     const previousPageCount = Number(req.body?.pageCount || 0) || 1;
     const pdfBase64 = req.file.buffer.toString('base64');
 
+    const signal = createResponseAbortSignal(res);
     const { markdown: rawAiMarkdown, modelUsed } = await convertPdfToMarkdownWithGemini(
       pdfBase64,
       {
         model,
         allowFallback,
+        signal,
       }
     );
 
@@ -1236,7 +1358,7 @@ app.post('/api/articles/extract-sections', async (req, res) => {
       (needConclusion || (needMethodology && needResults))
     ) {
       try {
-        const model = normalizeGeminiModel(req.body?.model);
+        const model = normalizeRequestedModel(req.body?.model);
         const allowFallback = req.body?.allowFallback !== false;
         const { prunedBody, detectedHeadings } = pruneMarkdownBeforeTerminalSections(rawText);
         const aiSections = await provider.extractMissingSectionsFromMarkdown(
@@ -1351,7 +1473,7 @@ app.post('/api/articles/upload-pdf', upload.single('pdf'), async (req, res) => {
       (forceMultimodal || conclusionText.length < 120) &&
       req.file.buffer.byteLength <= 10 * 1024 * 1024
     ) {
-      const model = normalizeGeminiModel(req.body?.model);
+      const model = normalizeRequestedModel(req.body?.model);
       const allowFallback = req.body?.allowFallback !== 'false';
       const geminiExtracted = await getActiveAIProvider().extractConclusionFromPdf(
         req.file.buffer.toString('base64'),
@@ -1417,7 +1539,7 @@ app.post('/api/articles/analyze', async (req, res) => {
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== false;
 
     const analysis = await getActiveAIProvider().analyzeArticleConclusion(
@@ -1430,7 +1552,7 @@ app.post('/api/articles/analyze', async (req, res) => {
         keywords: article.keywords ? String(article.keywords) : undefined,
         conclusionText,
       },
-      { model, allowFallback }
+      { model, allowFallback, signal: createResponseAbortSignal(res) }
     );
 
     return res.json({ analysis });
@@ -1466,7 +1588,7 @@ app.post('/api/synthesis/update', async (req, res) => {
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== false;
     const rawContext =
       req.body?.projectContext && typeof req.body.projectContext === 'object'
@@ -1478,6 +1600,7 @@ app.post('/api/synthesis/update', async (req, res) => {
     const synthesis = await getActiveAIProvider().synthesizeTetradAndTable(eligible, {
       model,
       allowFallback,
+      signal: createResponseAbortSignal(res),
       projectName: typeof rawContext.projectName === 'string' ? rawContext.projectName : undefined,
       researchTopic:
         typeof rawContext.researchTopic === 'string' ? rawContext.researchTopic : undefined,
@@ -1493,66 +1616,6 @@ app.post('/api/synthesis/update', async (req, res) => {
       'Synthesis error',
       err,
       'Erro ao consolidar síntese com Gemini.'
-    );
-  }
-});
-
-// 7. Generic Article Question Validator (Q1, Q2, Qn... across user-selected 0..6 sections)
-app.post('/api/articles/validate-questions', async (req, res) => {
-  try {
-    const article = req.body?.article;
-    const rawQuestions = Array.isArray(req.body?.questions)
-      ? (req.body.questions as ValidationQuestion[])
-      : [];
-    const defaultFields = Array.isArray(req.body?.defaultFields)
-      ? (req.body.defaultFields as ValidationFieldKey[])
-      : [];
-
-    if (!article || typeof article !== 'object') {
-      return res.status(400).json({ error: 'Dados do artigo ausentes para validação.' });
-    }
-
-    const activeQuestions = rawQuestions
-      .filter((q) => q && q.enabled && typeof q.text === 'string' && q.text.trim().length > 0)
-      .slice(0, MAX_VALIDATION_QUESTIONS);
-    if (activeQuestions.length === 0) {
-      return res.status(400).json({
-        error: 'Cadastre e ative pelo menos uma pergunta no validador antes de executar.',
-      });
-    }
-
-    const model = normalizeGeminiModel(req.body?.model);
-    const allowFallback = req.body?.allowFallback !== false;
-
-    const result = await getActiveAIProvider().validateArticleQuestions(
-      {
-        article: {
-          title: article.title ? String(article.title) : '',
-          abstract: article.abstract ? String(article.abstract) : '',
-          keywords: article.keywords ? String(article.keywords) : '',
-          introductionText: article.introductionText ? String(article.introductionText) : '',
-          methodologyText: article.methodologyText ? String(article.methodologyText) : '',
-          resultsText: article.resultsText ? String(article.resultsText) : '',
-          resumeText: article.resumeText
-            ? String(article.resumeText)
-            : article.analysisSummary
-            ? String(article.analysisSummary)
-            : '',
-          conclusionText: article.conclusionText ? String(article.conclusionText) : '',
-        },
-        questions: activeQuestions,
-        defaultFields,
-      },
-      { model, allowFallback }
-    );
-
-    return res.json(result);
-  } catch (err) {
-    return sendGeminiRouteError(
-      res,
-      'Validate questions error',
-      err,
-      'Erro ao validar perguntas do artigo com Gemini.'
     );
   }
 });
@@ -1746,7 +1809,7 @@ app.post('/api/articles/validate-unified', async (req, res) => {
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== false;
 
     const result = await validateArticleUnified(
@@ -1776,6 +1839,7 @@ app.post('/api/articles/validate-unified', async (req, res) => {
           fullMarkdown: article.fullMarkdown ? String(article.fullMarkdown) : '',
           markdownSource:
             article.markdownSource === 'local_library' ||
+            article.markdownSource === 'local_docling' ||
             article.markdownSource === 'hybrid_ai' ||
             article.markdownSource === 'ai_multimodal' ||
             article.markdownSource === 'legacy_text'
@@ -1786,7 +1850,7 @@ app.post('/api/articles/validate-unified', async (req, res) => {
         coherenceCriteria: activeCriteria,
         defaultFields,
       },
-      { model, allowFallback }
+      { model, allowFallback, signal: createResponseAbortSignal(res) }
     );
 
     return res.json(result);
@@ -1823,7 +1887,7 @@ app.post('/api/framework/extract-base-pdf', upload.single('pdf'), async (req, re
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== 'false';
     const researchTopic = typeof req.body?.researchTopic === 'string' ? req.body.researchTopic : '';
     const researchObjective =
@@ -1874,7 +1938,7 @@ app.post('/api/synthesis/custom-view', async (req, res) => {
       });
     }
 
-    const model = normalizeGeminiModel(req.body?.model);
+    const model = normalizeRequestedModel(req.body?.model);
     const allowFallback = req.body?.allowFallback !== false;
 
     const result = await synthesizeCustomView(

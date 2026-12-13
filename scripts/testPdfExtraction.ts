@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
+import {
+  __resetDoclingHealthCacheForTests,
+  convertPdfWithLocalDocling,
+  DOCLING_PAGE_BREAK_PLACEHOLDER,
+  resolveLocalDoclingBaseUrl,
+} from '../server/doclingClient.ts';
+import {
+  evaluateAiPageReplacement,
+  postProcessScientificMarkdown,
+  repairAndValidateLatex,
+  repairMarkdownTables,
+} from '../server/markdownPostProcess.ts';
 import {
   assemblePageMarkdowns,
   deriveDirectPdfUrls,
@@ -9,7 +22,6 @@ import {
   extractPdfLinksFromHtml,
   extractRawPdfWithDiagnostics,
   extractSectionsFromMarkdown,
-  extractSectionsFromPlainText,
   normalizeLatexDelimiters,
   pruneMarkdownBeforeTerminalSections,
   slicePdfPages,
@@ -20,7 +32,7 @@ import { normalizeKnownOaPdfHref } from '../src/utils/oaUrlNormalizer.ts';
 
 const PDF_DIR = path.resolve(process.cwd(), 'public/assets/test-pdfs');
 
-function runUnitTests() {
+async function runUnitTests() {
   console.log('\n=== Teste 1: Zero Links, LaTeX, OA Discovery (HAL/arXiv/PMC) & Guarda Estrita de Título (Página 1) ===\n');
 
   // 1. arXiv /abs/ URL & DOI + OpenReview + ACL + Europe PMC
@@ -296,6 +308,93 @@ function runUnitTests() {
   console.log('  [OK] Normalização de delimitadores LaTeX (\\(...\\) e \\[...\\]) para KaTeX');
   console.log('  [OK] Parser estrutural .MD reconhece cabeçalhos com subtítulo e bloqueia vazamento de Apêndices/Referências');
   console.log('  [OK] Normalização de espaços/quebras de linha artificiais e extração completa sem limite de 7.5k chars');
+
+  // 12. Deterministic GFM table repair & KaTeX LaTeX validation (pipes inside math in tables, missing separators, $ x $ spaces)
+  const brokenTableAndMath = [
+    '| Metric | Formula | Value |',
+    '| Conditional | $ P(A | B) = \\frac{P(A \\cap B)}{P(B)} $ | 0.92 |',
+    '| Norm | $ \\|x\\|_2 $ |',
+  ].join('\n');
+  const postRes = postProcessScientificMarkdown(brokenTableAndMath);
+  assert.ok(
+    postRes.markdown.includes('| --- | --- | --- |'),
+    `Deve inserir linha separadora GFM ausente:\n${postRes.markdown}`
+  );
+  assert.ok(
+    postRes.markdown.includes('\\mid') && postRes.markdown.includes('\\Vert'),
+    `Deve converter | e \\| dentro de $...$ em tabelas para \\mid e \\Vert:\n${postRes.markdown}`
+  );
+  assert.equal(postRes.invalidFormulas, 0, `Fórmulas reparadas devem validar 100% no KaTeX (erros: ${postRes.invalidSamples.join(', ')})`);
+  assert.equal(postRes.validFormulas, 2);
+
+  // 13. Anti-regression guard: rejects AI truncation (>45% lost) and LLM refusals
+  const richLocalPage = 'A'.repeat(300) + ' detailed scientific prose about methodology and results.';
+  const truncatedEval = evaluateAiPageReplacement({
+    localPageMd: richLocalPage,
+    rawAiPageMd: 'Short summary only.',
+  });
+  assert.equal(truncatedEval.accepted, false);
+
+  const refusalEval = evaluateAiPageReplacement({
+    localPageMd: richLocalPage,
+    rawAiPageMd: "I'm sorry, I cannot read this PDF page.",
+  });
+  assert.equal(refusalEval.accepted, false);
+
+  const repairedInline = repairAndValidateLatex('The loss is $ \\mathcal{L} = \\sum_{i=1}^{n} y_i $ with 95% accuracy.');
+  assert.equal(repairedInline.invalidFormulas, 0);
+  assert.ok(repairedInline.markdown.includes('$\\mathcal{L} = \\sum_{i=1}^{n} y_i$'));
+
+  const tableNorm = repairMarkdownTables('| A | B |\n| --- |\n| 1 | 2 | 3 |');
+  assert.ok(tableNorm.includes('| --- | --- |'));
+  assert.ok(tableNorm.includes('| 1 | 2 / 3 |'));
+
+  // 14. Optional local IBM Docling client: SSRF loopback check + offline fallback + mock conversion
+  assert.equal(resolveLocalDoclingBaseUrl('https://remote.attacker.test:5001'), null);
+  assert.equal(resolveLocalDoclingBaseUrl('http://127.0.0.1:5001/'), 'http://127.0.0.1:5001');
+  __resetDoclingHealthCacheForTests();
+  const offlineDocling = await convertPdfWithLocalDocling(Buffer.from('%PDF-1.4\n'), 2, {
+    baseUrlOverride: 'http://127.0.0.1:1',
+  });
+  assert.equal(offlineDocling, null);
+
+  const mockServer = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok' }));
+      return;
+    }
+    if (req.url === '/v1/convert/file') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          document: {
+            md_content: `# Page 1\n\n$$E = mc^2$$\n${DOCLING_PAGE_BREAK_PLACEHOLDER}\n## Page 2\n\n| K | V |\n| --- | --- |\n| 1 | 2 |`,
+          },
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  try {
+    const addr = mockServer.address();
+    assert(addr && typeof addr === 'object');
+    __resetDoclingHealthCacheForTests();
+    const docRes = await convertPdfWithLocalDocling(Buffer.from('%PDF-1.4\n'), 2, {
+      baseUrlOverride: `http://127.0.0.1:${addr.port}`,
+    });
+    assert.ok(docRes && docRes.pageMarkdowns.length === 2);
+    assert.ok(docRes.pageMarkdowns[0].includes('E = mc^2'));
+    assert.ok(docRes.pageMarkdowns[1].includes('| K | V |'));
+  } finally {
+    await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+  }
+
+  console.log('  [OK] Reparo de tabelas GFM, validação real de LaTeX via KaTeX e guarda anti-regressão da IA');
+  console.log('  [OK] Conector opcional IBM Docling (loopback SSRF guard, fallback offline e split por página)');
 }
 
 async function createSyntheticTestPdfBuffer(): Promise<Buffer> {
@@ -341,7 +440,7 @@ async function createSyntheticTestPdfBuffer(): Promise<Buffer> {
 }
 
 async function runTests() {
-  runUnitTests();
+  await runUnitTests();
 
   const pdfTargets: Array<{ name: string; buffer: Buffer }> = [];
   if (fs.existsSync(PDF_DIR)) {

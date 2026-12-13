@@ -15,21 +15,28 @@ import {
   parseCompressedWorkspaceBackup,
   type FullBackupEnvelope,
 } from '../utils/projectDb';
-import type { LocalProviderStatus } from '../utils/safeFetch';
+import type { AIProviderId, LocalProviderStatus } from '../utils/safeFetch';
 import { AiCredentialsPanel } from './AiCredentialsPanel';
 import { useI18n } from '../i18n/I18nContext';
+
+const ONBOARDING_PROVIDERS: AIProviderId[] = [
+  'gemini',
+  'openai',
+  'anthropic',
+  'openai_compatible',
+  'none',
+];
 
 interface FirstRunOnboardingViewProps {
   providerStatus: LocalProviderStatus | null;
   localSessionActive: boolean;
-  isRenewingSession: boolean;
   onProviderStatusChange: (status: LocalProviderStatus) => void;
-  onVerifyAndUnlockGemini: () => Promise<{ ok: boolean; configured: boolean }>;
   onCreateFirstProject: (input: {
     name: string;
     researchTopic: string;
     researchObjective: string;
     templateKind: ProjectTemplateKind;
+    selectedModel?: string;
   }) => Promise<void>;
   onRestoreBackup: (envelope: FullBackupEnvelope, sourceLabel: string) => Promise<void>;
 }
@@ -44,8 +51,6 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
   const { lang, setLang, pick } = useI18n();
 
   const [aiVerified, setAiVerified] = useState(false);
-  const [localOnlyBypass, setLocalOnlyBypass] = useState(false);
-  const [localBypassNote, setLocalBypassNote] = useState<string | null>(null);
 
   const [projectName, setProjectName] = useState('');
   const [researchTopic, setResearchTopic] = useState('');
@@ -56,7 +61,7 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isServerAiConfigured = Boolean(providerStatus?.configured);
-  const step2Unlocked = isServerAiConfigured || aiVerified || localOnlyBypass;
+  const step2Unlocked = isServerAiConfigured || aiVerified;
 
   const handleSubmitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -69,6 +74,7 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
         researchTopic: researchTopic.trim(),
         researchObjective: researchObjective.trim(),
         templateKind,
+        selectedModel: providerStatus?.defaultModel || providerStatus?.activeModel || undefined,
       });
     } finally {
       setIsCreating(false);
@@ -183,8 +189,8 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
                 </h2>
                 <p className="text-xs text-[#64748B] mt-0.5">
                   {pick(
-                    'Escolha entre Gemini (AI Studio), Vertex AI, OpenAI, Anthropic Claude ou um servidor local compatível (Ollama / LM Studio).',
-                    'Choose between Gemini (AI Studio), Vertex AI, OpenAI, Anthropic Claude, or a local OpenAI-compatible server (Ollama / LM Studio).'
+                    'Escolha entre Gemini, OpenAI (GPT), Anthropic (Claude), servidor local (Ollama / LM Studio com detecção automática) ou Modo sem IA, e defina o modelo padrão.',
+                    'Choose between Gemini, OpenAI (GPT), Anthropic (Claude), a local server (Ollama / LM Studio with auto-detection), or No AI Mode, and pick your default model.'
                   )}
                 </p>
               </div>
@@ -213,46 +219,21 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
 
           <AiCredentialsPanel
             providerStatus={providerStatus}
-            onProviderStatusChange={(next) => {
-              onProviderStatusChange(next);
-              if (next.configured) setLocalOnlyBypass(false);
-            }}
+            allowedProviders={ONBOARDING_PROVIDERS}
+            onProviderStatusChange={onProviderStatusChange}
             onVerified={(next) => {
               onProviderStatusChange(next);
               setAiVerified(true);
-              setLocalOnlyBypass(false);
             }}
           />
 
-          {localBypassNote && (
-            <div className="p-3 rounded-md border bg-[#F0FDF4] border-[#BBF7D0] text-xs text-[#166534]">
-              {localBypassNote}
-            </div>
-          )}
-
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F1F5F9]">
-            <div>
-              {!step2Unlocked && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLocalOnlyBypass(true);
-                    setLocalBypassNote(
-                      pick(
-                        'Modo local (0 tokens) ativado. Você pode criar seu projeto, buscar artigos e baixar PDFs/Markdown localmente.',
-                        'Local mode (0 tokens) enabled. You can create your project, discover papers, and download PDFs/Markdown locally.'
-                      )
-                    );
-                  }}
-                  className="h-8 text-xs font-medium text-[#475569] hover:text-[#0F172A] underline"
-                >
-                  {pick(
-                    'Continuar sem IA por enquanto (Modo Local 0 tokens)',
-                    'Continue without AI for now (0-token Local Mode)'
-                  )}
-                </button>
+            <span className="text-[11px] text-[#64748B]">
+              {pick(
+                'Você pode trocar de provedor (incluindo Vertex AI) ou de modelo a qualquer momento em Backup & Configurações.',
+                'You can switch providers (including Vertex AI) or models anytime in Backup & Settings.'
               )}
-            </div>
+            </span>
 
             <span className="text-[11px] text-[#64748B]">
               {localSessionActive

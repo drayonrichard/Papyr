@@ -28,7 +28,7 @@ import type {
   ArticleRecord,
   BatchConcurrency,
   CoherenceCriterion,
-  GeminiModelId,
+  AIModelId,
   ProjectTemplateKind,
   ScoringWeights,
   ValidationFieldKey,
@@ -40,7 +40,6 @@ import {
   createDefaultCoherenceCriteria,
   createDefaultValidationQuestions,
   DEFAULT_SCORING_WEIGHTS,
-  getEffectiveQuestionFields,
   VALIDATION_FIELD_OPTIONS,
 } from '../data/validationDefaults';
 import {
@@ -51,6 +50,8 @@ import {
   useI18n,
 } from '../i18n/I18nContext';
 import { isStructuredTetradTemplate } from '../utils/projectDb';
+import type { AIProviderId } from '../data/aiModelCatalog';
+import { ModelPicker } from './ModelPicker';
 
 interface QuestionValidatorViewProps {
   projectTemplateKind: ProjectTemplateKind;
@@ -59,10 +60,13 @@ interface QuestionValidatorViewProps {
   researchTopic?: string;
   researchObjective?: string;
   onChangeResearchContext?: (patch: { researchTopic?: string; researchObjective?: string }) => void;
-  selectedModel: GeminiModelId;
+  activeProvider?: AIProviderId;
+  aiEnabled?: boolean;
+  onOpenAiSettings?: () => void;
+  selectedModel: AIModelId;
   allowModelFallback: boolean;
   batchConcurrency: BatchConcurrency;
-  onChangeModel: (model: GeminiModelId) => void;
+  onChangeModel: (model: AIModelId) => void;
   onChangeAllowFallback: (allow: boolean) => void;
   onChangeBatchConcurrency: (concurrency: BatchConcurrency) => void;
   isSynthesizing?: boolean;
@@ -75,12 +79,10 @@ interface QuestionValidatorViewProps {
   coherenceCriteria: CoherenceCriterion[];
   scoringWeights: ScoringWeights;
   defaultFields: ValidationFieldKey[];
-  autoScrape: boolean;
   onChangeQuestions: (next: ValidationQuestion[]) => void;
   onChangeCoherenceCriteria: (next: CoherenceCriterion[]) => void;
   onChangeScoringWeights: (next: ScoringWeights) => void;
   onChangeDefaultFields: (next: ValidationFieldKey[]) => void;
-  onChangeAutoScrape: (next: boolean) => void;
   isEnrichingCitations?: boolean;
   onEnrichCitations?: () => void;
   isValidatingBatch: boolean;
@@ -140,6 +142,9 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
   researchTopic = '',
   researchObjective = '',
   onChangeResearchContext,
+  activeProvider = 'gemini',
+  aiEnabled = true,
+  onOpenAiSettings,
   selectedModel,
   allowModelFallback,
   batchConcurrency,
@@ -156,12 +161,10 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
   coherenceCriteria,
   scoringWeights,
   defaultFields,
-  autoScrape,
   onChangeQuestions,
   onChangeCoherenceCriteria,
   onChangeScoringWeights,
   onChangeDefaultFields,
-  onChangeAutoScrape,
   isEnrichingCitations = false,
   onEnrichCitations,
   isValidatingBatch,
@@ -590,34 +593,23 @@ export const QuestionValidatorView: React.FC<QuestionValidatorViewProps> = ({
             <label htmlFor="validator-model-select" className="font-medium text-[#0F172A] whitespace-nowrap">
               {pick('Modelo de IA:', 'AI Model:')}
             </label>
-            <select
+            <ModelPicker
               id="validator-model-select"
+              provider={activeProvider}
               value={selectedModel}
-              disabled={isValidatingBatch}
-              onChange={(e) => onChangeModel(e.target.value as GeminiModelId)}
-              className="h-8 px-2.5 text-xs bg-[#F8FAFC] border border-[#CBD5E1] rounded-md text-[#0F172A] focus:outline-none focus:border-[#1D4ED8] disabled:opacity-60"
-            >
-              <optgroup label="Gemini">
-                <option value="gemini-4-neon">
-                  {pick('Gemini 4 Neon', 'Gemini 4 Neon')}
-                </option>
-                <option value="gemini-4-hydrogen">
-                  {pick('Gemini 4 Hydrogen (Padrão)', 'Gemini 4 Hydrogen (Default)')}
-                </option>
-                <option value="gemini-4-argon">
-                  {pick('Gemini 4 Argon', 'Gemini 4 Argon')}
-                </option>
-                <option value="gemini-3.5-flash-lite">
-                  {pick('Gemini 3.5 Flash Lite', 'Gemini 3.5 Flash Lite')}
-                </option>
-                <option value="gemini-flash-latest">
-                  {pick('Gemini Flash Latest', 'Gemini Flash Latest')}
-                </option>
-                <option value="gemini-flash-lite-latest">
-                  {pick('Gemini Flash-Lite Latest', 'Gemini Flash-Lite Latest')}
-                </option>
-              </optgroup>
-            </select>
+              disabled={isValidatingBatch || !aiEnabled}
+              onChange={(modelId) => onChangeModel(modelId)}
+              variant="compact"
+            />
+            {!aiEnabled && onOpenAiSettings && (
+              <button
+                type="button"
+                onClick={onOpenAiSettings}
+                className="text-[11px] font-medium text-[#1D4ED8] hover:underline"
+              >
+                {pick('Ativar IA em Configurações', 'Enable AI in Settings')}
+              </button>
+            )}
 
             <span className="hidden sm:inline text-[#CBD5E1]" aria-hidden="true">
               |

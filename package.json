@@ -2,7 +2,6 @@
   "name": "papyr",
   "private": true,
   "version": "1.0.0",
-  "license": "AGPL-3.0-or-later",
   "author": "Drayon R. M. D. Silva (https://github.com/drayonrichard/Papyr)",
   "homepage": "https://github.com/drayonrichard/Papyr",
   "repository": {
@@ -11,28 +10,24 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
+    "dev": "node server.ts",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:pdf": "tsx scripts/testPdfExtraction.ts",
-    "test:security": "tsx scripts/testSecurityAndCredentials.ts"
+    "test": "npm run lint && npm run test:security && npm run test:pdf",
+    "test:security": "node scripts/testSecurityAndCredentials.ts",
+    "test:pdf": "node scripts/testPdfExtraction.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@pdf2md/core": "^0.3.0",
-    "@tailwindcss/vite": "^4.3.3",
-    "@types/multer": "^2.3.0",
-    "@vitejs/plugin-react": "^6.1.1",
     "cheerio": "^1.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
-    "firebase": "^13.4.0",
     "katex": "^0.19.1",
     "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
     "multer": "^2.5.0",
     "pdf-lib": "^1.17.1",
     "react": "^19.0.1",
@@ -41,23 +36,22 @@
     "rehype-katex": "^7.0.1",
     "remark-gfm": "^4.0.1",
     "remark-math": "^6.0.0",
-    "unpdf": "^2.2.2",
-    "vite": "^8.3.0"
+    "unpdf": "^2.2.2"
+  },
+  "overrides": {
+    "katex": "^0.19.1",
+    "pdfjs-dist": ">=6.2.108"
   },
   "devDependencies": {
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/express": "^4.17.21",
+    "@types/multer": "^2.3.0",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "@vitejs/plugin-react": "^6.1.1",
     "tailwindcss": "^4.3.3",
-    "tsx": "^4.21.0",
     "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
-  },
-  "overrides": {
-    "pdfjs-dist": "^6.5.438",
-    "@grpc/grpc-js": "^1.13.7",
-    "katex": "$katex"
+    "vite": "^8.3.0"
   }
 }

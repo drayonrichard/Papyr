@@ -1,17 +1,14 @@
-import type { ArticleAnalysis, ArticleRecord, QuestionValidationAnswer, ValidationFieldKey } from '../src/types.ts';
+import type { ArticleAnalysis, ArticleRecord } from '../src/types.ts';
 import {
   analyzeArticleConclusionEnglish,
   extractConclusionFromPdfWithGemini,
   extractMissingSectionsFromMarkdownWithGemini,
   synthesizeTetradAndTable,
-  validateArticleQuestions,
   type GeminiExecutionOptions,
   type MissingSectionsAiInput,
   type MissingSectionsAiResult,
-  type ModelUsedLabel,
   type StructuredSynthesisContext,
   type SynthesisResponse,
-  type ValidateArticleQuestionsInput,
 } from './gemini.ts';
 import { getCredentialSource } from './credentialStore.ts';
 import {
@@ -19,6 +16,7 @@ import {
   getActiveProviderConfig,
   getMissingFields,
   getProviderDisplayName,
+  isAIEnabled,
   isProviderConfigured,
   type AIProviderId,
 } from './llmProviders.ts';
@@ -31,6 +29,8 @@ export interface AIProviderStatus {
   activeProvider: AIProviderId;
   activeProviderLabel: string;
   activeModel: string;
+  defaultModel: string;
+  aiEnabled: boolean;
   configured: boolean;
   missingFields: string[];
   authMode: AuthMode;
@@ -61,18 +61,16 @@ export interface AIProviderAdapter {
     analyzedArticles: ArticleRecord[],
     options?: GeminiExecutionOptions & StructuredSynthesisContext
   ): Promise<SynthesisResponse>;
-  validateArticleQuestions(
-    input: ValidateArticleQuestionsInput,
-    options?: GeminiExecutionOptions
-  ): Promise<{
-    answers: QuestionValidationAnswer[];
-    fieldsEvaluated: ValidationFieldKey[];
-    modelUsed: ModelUsedLabel;
-  }>;
 }
 
 function resolveAuthMode(provider: AIProviderId, configured: boolean): AuthMode {
   if (!configured) return 'unconfigured';
+  if (provider === 'none') {
+    const src = getCredentialSource('AI_PROVIDER');
+    if (src === 'env') return 'server_env';
+    if (src === 'file') return 'local_file';
+    return 'local_file';
+  }
   const primaryKeyName =
     provider === 'gemini'
       ? 'GEMINI_API_KEY'
@@ -100,23 +98,25 @@ export function getActiveAIProvider(): AIProviderAdapter {
   const cfg = getActiveProviderConfig();
   return {
     id: cfg.id,
-    isConfigured: () => isProviderConfigured(getActiveProviderConfig()),
+    isConfigured: () => isAIEnabled(getActiveProviderConfig()),
     extractConclusionFromPdf: extractConclusionFromPdfWithGemini,
     extractMissingSectionsFromMarkdown: extractMissingSectionsFromMarkdownWithGemini,
     analyzeArticleConclusion: analyzeArticleConclusionEnglish,
     synthesizeTetradAndTable,
-    validateArticleQuestions,
   };
 }
 
 export function getAIProviderStatus(): AIProviderStatus {
   const cfg = getActiveProviderConfig();
   const missingFields = getMissingFields(cfg);
-  const configured = missingFields.length === 0;
+  const configured = isProviderConfigured(cfg);
+  const aiEnabled = isAIEnabled(cfg);
   return {
     activeProvider: cfg.id,
     activeProviderLabel: getProviderDisplayName(cfg.id),
     activeModel: cfg.model,
+    defaultModel: cfg.model,
+    aiEnabled,
     configured,
     missingFields,
     authMode: resolveAuthMode(cfg.id, configured),

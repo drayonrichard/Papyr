@@ -6,6 +6,7 @@ import {
   type GenerateContentResponse,
 } from '@google/genai';
 import type {
+  AIModelId,
   ArticleAnalysis,
   ArticleClassification,
   ArticleEnglishSnapshot,
@@ -18,7 +19,6 @@ import type {
   CoherenceStatus,
   CustomSynthesisView,
   DiscussionScope,
-  GeminiModelId,
   MarkdownSourceMode,
   QuestionValidationAnswer,
   SynthesisBoardEntry,
@@ -31,40 +31,37 @@ import type {
 } from '../src/types.ts';
 import { BASELINE_AUGMENTATION_TABLE, BASELINE_TETRAD } from '../src/data/baseline.ts';
 import { extractSectionsFromMarkdown } from './scraper.ts';
+import { evaluateAiPageReplacement } from './markdownPostProcess.ts';
 import {
   createGoogleGenAIClient,
   generateWithNonGoogleProvider,
   getActiveProviderConfig,
   getProviderDisplayName,
   isGoogleProvider,
+  sanitizeUpstreamDetail,
   type ProviderConfig,
 } from './llmProviders.ts';
+import {
+  ALL_GEMINI_CATALOG_IDS,
+  doesModelBelongToProvider,
+  findCatalogModel,
+  getDefaultModel,
+  getFallbackModel,
+  normalizeStoredModelId,
+} from '../src/data/aiModelCatalog.ts';
 
-/** Model identifier reported back to the UI (Gemini id or the configured provider model name). */
+/** Model identifier reported back to the UI (active provider's model ID). */
 export type ModelUsedLabel = string;
 
-export const VALID_GEMINI_MODELS: readonly GeminiModelId[] = [
-  'gemini-4-neon',
-  'gemini-4-hydrogen',
-  'gemini-4-argon',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-latest',
-  'gemini-flash-lite-latest',
-] as const;
+/** Models that benefit from explicit LOW thinking budget when returning strict JSON. */
+const MODELS_REQUIRING_LOW_THINKING = new Set<string>(['gemini-4-hydrogen']);
 
-export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-4-hydrogen';
-export const FALLBACK_GEMINI_MODEL: GeminiModelId = 'gemini-3.5-flash-lite';
-
-export function getAlternateGeminiModel(model: GeminiModelId): GeminiModelId {
-  if (model === 'gemini-3.5-flash-lite' || model === 'gemini-flash-lite-latest') {
-    return 'gemini-4-hydrogen';
-  }
-  return 'gemini-3.5-flash-lite';
-}
-
-function resolveSdkModelId(model: GeminiModelId): string {
+/**
+ * Resolves Papyr rolling aliases (`*-latest`) to concrete model IDs accepted by
+ * both Google AI Studio and Vertex AI so alias mismatches never trigger HTTP 404.
+ */
+function resolveSdkModelId(model: AIModelId): string {
   switch (model) {
-    case 'gemini-3.5-flash-lite':
     case 'gemini-flash-lite-latest':
       return 'gemini-3.5-flash-lite';
     case 'gemini-flash-latest':
@@ -74,27 +71,19 @@ function resolveSdkModelId(model: GeminiModelId): string {
   }
 }
 
-function getGeminiModelDisplayName(model: GeminiModelId): string {
-  switch (model) {
-    case 'gemini-4-neon':
-      return 'Gemini 4 Neon';
-    case 'gemini-4-hydrogen':
-      return 'Gemini 4 Hydrogen';
-    case 'gemini-4-argon':
-      return 'Gemini 4 Argon';
-    case 'gemini-3.5-flash-lite':
-      return 'Gemini 3.5 Flash Lite';
-    case 'gemini-flash-latest':
-      return 'Gemini Flash Latest';
-    case 'gemini-flash-lite-latest':
-      return 'Gemini Flash-Lite Latest';
-  }
+function getModelDisplayName(model: AIModelId): string {
+  const fromCatalog =
+    findCatalogModel('gemini', model) ||
+    findCatalogModel('openai', model) ||
+    findCatalogModel('anthropic', model);
+  if (fromCatalog) return fromCatalog.label;
+  return model || 'Modelo de IA';
 }
 
 const MODEL_OVERLOAD_COOLDOWN_MS = 45_000;
-const modelOverloadUntil = new Map<GeminiModelId, number>();
+const modelOverloadUntil = new Map<AIModelId, number>();
 
-function isModelInOverloadCooldown(model: GeminiModelId): boolean {
+function isModelInOverloadCooldown(model: AIModelId): boolean {
   const until = modelOverloadUntil.get(model);
   if (!until) return false;
   if (Date.now() >= until) {
@@ -104,20 +93,20 @@ function isModelInOverloadCooldown(model: GeminiModelId): boolean {
   return true;
 }
 
-function markModelOverloaded(model: GeminiModelId): void {
+function markModelOverloaded(model: AIModelId): void {
   modelOverloadUntil.set(model, Date.now() + MODEL_OVERLOAD_COOLDOWN_MS);
 }
 
-function clearModelOverload(model: GeminiModelId): void {
+function clearModelOverload(model: AIModelId): void {
   modelOverloadUntil.delete(model);
 }
 
 export class GeminiServiceError extends Error {
   readonly statusCode: number;
   readonly isTransient: boolean;
-  readonly modelTried: GeminiModelId;
+  readonly modelTried: AIModelId;
 
-  constructor(message: string, opts: { statusCode: number; isTransient: boolean; modelTried: GeminiModelId }) {
+  constructor(message: string, opts: { statusCode: number; isTransient: boolean; modelTried: AIModelId }) {
     super(message);
     this.name = 'GeminiServiceError';
     this.statusCode = opts.statusCode;
@@ -127,18 +116,42 @@ export class GeminiServiceError extends Error {
 }
 
 export interface GeminiExecutionOptions {
-  model?: GeminiModelId;
+  model?: AIModelId;
   allowFallback?: boolean;
+  signal?: AbortSignal;
 }
 
-export function normalizeGeminiModel(raw?: unknown): GeminiModelId {
-  if (raw === 'gemini-3.1-flash-lite') {
-    return 'gemini-3.5-flash-lite';
+function normalizeGoogleModelId(raw?: unknown, fallback?: string): AIModelId {
+  const clean = normalizeStoredModelId(raw);
+  if (
+    clean &&
+    ((ALL_GEMINI_CATALOG_IDS as readonly string[]).includes(clean) ||
+      clean.toLowerCase().startsWith('gemini-'))
+  ) {
+    return clean;
   }
-  if (typeof raw === 'string' && (VALID_GEMINI_MODELS as readonly string[]).includes(raw)) {
-    return raw as GeminiModelId;
+  const cleanFallback = normalizeStoredModelId(fallback);
+  return cleanFallback || getDefaultModel('gemini');
+}
+
+/**
+ * Normalizes a requested model ID against the currently active provider.
+ * Honors per-request model overrides across all providers (Gemini, Vertex,
+ * OpenAI, Anthropic, and local OpenAI-compatible servers) and falls back to
+ * the provider's configured default when omitted or incompatible.
+ */
+export function normalizeRequestedModel(raw?: unknown, cfg?: ProviderConfig): AIModelId {
+  const activeCfg = cfg || getActiveProviderConfig();
+  if (activeCfg.id === 'none') return '';
+  const clean = normalizeStoredModelId(raw);
+  if (isGoogleProvider(activeCfg.id)) {
+    return normalizeGoogleModelId(clean, activeCfg.model || getDefaultModel(activeCfg.id));
   }
-  return DEFAULT_GEMINI_MODEL;
+  const fallback = normalizeStoredModelId(activeCfg.model) || getDefaultModel(activeCfg.id);
+  if (clean && doesModelBelongToProvider(activeCfg.id, clean)) {
+    return clean;
+  }
+  return fallback;
 }
 
 class InvalidGeminiJsonError extends Error {
@@ -150,19 +163,22 @@ class InvalidGeminiJsonError extends Error {
 
 type ModelCaller = (
   params: Omit<GenerateContentParameters, 'model'>,
-  model: GeminiModelId
+  model: AIModelId
 ) => Promise<{ text: string | undefined; modelLabel: ModelUsedLabel }>;
 
 /**
  * Builds a single-call executor bound to the active AI provider.
- * Gemini / Vertex use the official SDK with the Papyr model ids; other providers
- * (OpenAI, Anthropic, OpenAI-compatible) receive the same request translated by
- * llmProviders.ts and always use the model configured on the settings screen.
+ * Gemini / Vertex use the official Google SDK; OpenAI, Anthropic, and local
+ * OpenAI-compatible servers receive the translated request and honor the
+ * per-request model override (falling back to the configured default).
  */
-function getModelCaller(cfg: ProviderConfig): ModelCaller {
+function getModelCaller(cfg: ProviderConfig, signal?: AbortSignal): ModelCaller {
   if (isGoogleProvider(cfg.id)) {
     const ai: GoogleGenAI = createGoogleGenAIClient(cfg);
     return async (params, model) => {
+      if (signal?.aborted) {
+        throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+      }
       const response: GenerateContentResponse = await ai.models.generateContent({
         ...params,
         model: resolveSdkModelId(model),
@@ -170,12 +186,14 @@ function getModelCaller(cfg: ProviderConfig): ModelCaller {
       return { text: response.text, modelLabel: model };
     };
   }
-  return async (params) => {
+  return async (params, model) => {
+    const effectiveModel = model || cfg.model;
     const { text } = await generateWithNonGoogleProvider(
-      cfg,
-      params as unknown as Record<string, unknown>
+      { ...cfg, model: effectiveModel },
+      params as unknown as Record<string, unknown>,
+      signal
     );
-    return { text, modelLabel: cfg.model };
+    return { text, modelLabel: effectiveModel };
   };
 }
 
@@ -187,8 +205,26 @@ function getActiveApiLabel(): string {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Requisição cancelada pelo cliente.', 'AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Requisição cancelada pelo cliente.', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function getErrorText(err: unknown): string {
@@ -229,6 +265,13 @@ function isOverloadOrRateLimitError(err: unknown): boolean {
   );
 }
 
+function isModelNotFoundError(err: unknown): boolean {
+  const status = getErrorStatusCode(err);
+  if (status === 404) return true;
+  const msg = getErrorText(err).toLowerCase();
+  return msg.includes('not_found') || msg.includes('no longer available');
+}
+
 function isRetryableGeminiError(err: unknown): boolean {
   if (err instanceof InvalidGeminiJsonError) {
     return true;
@@ -256,21 +299,21 @@ function isRetryableGeminiError(err: unknown): boolean {
 
 export function formatFriendlyGeminiError(
   err: unknown,
-  modelTried: GeminiModelId,
-  modelsTried?: GeminiModelId[]
+  modelTried: AIModelId,
+  modelsTried?: AIModelId[]
 ): string {
   const uniqueTried = Array.from(
     new Set(modelsTried && modelsTried.length > 0 ? modelsTried : [modelTried])
   );
   const triedBoth = uniqueTried.length > 1;
-  const triedLabels = uniqueTried.map(getGeminiModelDisplayName).join(' e ');
-  const alternateLabel = getGeminiModelDisplayName(getAlternateGeminiModel(modelTried));
+  const triedLabels = uniqueTried.map(getModelDisplayName).join(' e ');
+  const alternateLabel = getModelDisplayName(getFallbackModel('gemini', modelTried));
   const apiLabel = getActiveApiLabel();
 
   if (err instanceof InvalidGeminiJsonError) {
     return triedBoth
       ? `Os modelos testados (${triedLabels}) retornaram uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" em instantes.`
-      : `O modelo ${getGeminiModelDisplayName(modelTried)} retornou uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
+      : `O modelo ${getModelDisplayName(modelTried)} retornou uma resposta estruturada incompleta ou inválida após múltiplas tentativas. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
 
   const status = getErrorStatusCode(err);
@@ -279,12 +322,12 @@ export function formatFriendlyGeminiError(
   if (status === 503 || raw.includes('unavailable') || raw.includes('high demand') || raw.includes('overloaded')) {
     return triedBoth
       ? `Os servidores da ${apiLabel} estão temporariamente sobrecarregados (erro 503 — alta demanda) nos modelos testados (${triedLabels}). Aguarde alguns instantes e clique em "Reprocessar Erros".`
-      : `O modelo ${getGeminiModelDisplayName(modelTried)} está temporariamente sobrecarregado (erro 503 — alta demanda) após múltiplas tentativas. Selecione "${alternateLabel}" na barra superior ou clique em "Reprocessar Erros" em instantes.`;
+      : `O modelo ${getModelDisplayName(modelTried)} está temporariamente sobrecarregado (erro 503 — alta demanda) após múltiplas tentativas. Selecione "${alternateLabel}" na barra superior ou clique em "Reprocessar Erros" em instantes.`;
   }
   if (status === 429 || raw.includes('resource_exhausted') || raw.includes('quota') || raw.includes('rate limit')) {
     return triedBoth
       ? `Limite temporário de requisições da ${apiLabel} atingido (429) nos modelos testados (${triedLabels}). Aguarde alguns segundos e clique em "Reprocessar Erros".`
-      : `Limite temporário de requisições da ${apiLabel} atingido (429) no modelo ${getGeminiModelDisplayName(modelTried)}. Aguarde alguns segundos e clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
+      : `Limite temporário de requisições da ${apiLabel} atingido (429) no modelo ${getModelDisplayName(modelTried)}. Aguarde alguns segundos e clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
   if (status === 401 || status === 403 || raw.includes('api_key_invalid') || raw.includes('permission_denied')) {
     return `Erro de autenticação ou permissão na ${apiLabel}. Verifique a credencial em "Backup & Configurações › Provedor de IA" e use "Testar conexão".`;
@@ -292,7 +335,7 @@ export function formatFriendlyGeminiError(
   if (status === 404 || raw.includes('not_found')) {
     return triedBoth
       ? `Os modelos solicitados (${triedLabels}) estão indisponíveis no momento (404). Tente novamente em instantes.`
-      : `Modelo ${getGeminiModelDisplayName(modelTried)} indisponível no momento (404). Tente alternar para "${alternateLabel}" na barra superior.`;
+      : `Modelo ${getModelDisplayName(modelTried)} indisponível no momento (404). Tente alternar para "${alternateLabel}" na barra superior.`;
   }
   if (
     raw.includes('etimedout') ||
@@ -306,7 +349,7 @@ export function formatFriendlyGeminiError(
   if (raw.includes('json') || raw.includes('syntaxerror') || raw.includes('unexpected token')) {
     return triedBoth
       ? `Os modelos testados (${triedLabels}) retornaram um formato JSON inválido. Clique em "Reprocessar Erros" em instantes.`
-      : `O modelo ${getGeminiModelDisplayName(modelTried)} retornou um formato JSON inválido. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
+      : `O modelo ${getModelDisplayName(modelTried)} retornou um formato JSON inválido. Clique em "Reprocessar Erros" ou alterne para "${alternateLabel}" na barra superior.`;
   }
 
   // Only pass through clean, pre-localized human messages that do not contain raw JSON or SDK stack noise
@@ -329,11 +372,18 @@ export function formatFriendlyGeminiError(
 
 function buildGeminiServiceError(
   err: unknown,
-  modelTried: GeminiModelId,
-  modelsTried?: GeminiModelId[]
+  modelTried: AIModelId,
+  modelsTried?: AIModelId[]
 ): GeminiServiceError {
   const status = getErrorStatusCode(err);
   const transient = isRetryableGeminiError(err);
+  if (status === 401 || status === 403 || status === 404) {
+    const activeCfg = getActiveProviderConfig();
+    const rawDetail = sanitizeUpstreamDetail(getErrorText(err), [activeCfg.apiKey]);
+    console.warn(
+      `[AI upstream ${status}] provider=${activeCfg.id} model=${modelTried} detail=${rawDetail}`
+    );
+  }
   return new GeminiServiceError(formatFriendlyGeminiError(err, modelTried, modelsTried), {
     statusCode: status || (transient ? 503 : 500),
     isTransient: transient,
@@ -342,15 +392,18 @@ function buildGeminiServiceError(
 }
 
 function buildModelExecutionQueue(
-  primaryModel: GeminiModelId,
+  primaryModel: AIModelId,
   allowFallback: boolean,
   providerUsesGeminiModels = true
-): Array<{ model: GeminiModelId; maxAttempts: number; pauseBeforeMs?: number }> {
+): Array<{ model: AIModelId; maxAttempts: number; pauseBeforeMs?: number }> {
   if (!allowFallback || !providerUsesGeminiModels) {
     return [{ model: primaryModel, maxAttempts: 3 }];
   }
 
-  const alternateModel = getAlternateGeminiModel(primaryModel);
+  const alternateModel = getFallbackModel('gemini', primaryModel);
+  if (!alternateModel || alternateModel === primaryModel) {
+    return [{ model: primaryModel, maxAttempts: 3 }];
+  }
   const primaryCooling = isModelInOverloadCooldown(primaryModel);
   const alternateCooling = isModelInOverloadCooldown(alternateModel);
 
@@ -370,10 +423,10 @@ function buildModelExecutionQueue(
 
 function applyModelCompatibleParams(
   params: Omit<GenerateContentParameters, 'model'>,
-  model: GeminiModelId
+  model: AIModelId
 ): Omit<GenerateContentParameters, 'model'> {
   if (
-    model === 'gemini-4-hydrogen' &&
+    MODELS_REQUIRING_LOW_THINKING.has(resolveSdkModelId(model)) &&
     params.config?.responseMimeType === 'application/json' &&
     !params.config.thinkingConfig
   ) {
@@ -456,9 +509,19 @@ async function generateContentWithRetry(
   params: Omit<GenerateContentParameters, 'model'>,
   options?: GeminiExecutionOptions
 ): Promise<{ response: { text: string | undefined }; modelUsed: ModelUsedLabel }> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+  }
   const providerCfg = getActiveProviderConfig();
-  const callModel = getModelCaller(providerCfg);
-  const primaryModel = normalizeGeminiModel(options?.model);
+  if (providerCfg.id === 'none') {
+    throw new GeminiServiceError(
+      'Modo sem IA (0 tokens) ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para usar recursos de IA.',
+      { statusCode: 409, isTransient: false, modelTried: '' }
+    );
+  }
+  const callModel = getModelCaller(providerCfg, signal);
+  const primaryModel = normalizeRequestedModel(options?.model, providerCfg);
   const allowFallback = options?.allowFallback !== false;
   const modelQueue = buildModelExecutionQueue(
     primaryModel,
@@ -467,12 +530,17 @@ async function generateContentWithRetry(
   );
 
   let lastError: unknown;
-  let lastModel: GeminiModelId = primaryModel;
-  const modelsTried: GeminiModelId[] = [];
+  let lastModel: AIModelId = primaryModel;
+  const modelsTried: AIModelId[] = [];
 
-  for (const stage of modelQueue) {
+  for (let stageIdx = 0; stageIdx < modelQueue.length; stageIdx++) {
+    const stage = modelQueue[stageIdx];
+    const hasNextStage = stageIdx < modelQueue.length - 1;
+    if (signal?.aborted) {
+      throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+    }
     if (stage.pauseBeforeMs) {
-      await sleep(stage.pauseBeforeMs);
+      await sleep(stage.pauseBeforeMs, signal);
     }
     lastModel = stage.model;
     if (!modelsTried.includes(stage.model)) {
@@ -482,14 +550,29 @@ async function generateContentWithRetry(
     let stageHitOverload = false;
 
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+      }
       try {
         const { text, modelLabel } = await callModel(effectiveParams, stage.model);
         clearModelOverload(stage.model);
         return { response: { text }, modelUsed: modelLabel };
       } catch (err) {
+        if (signal?.aborted || isAbortError(err)) {
+          throw err;
+        }
         lastError = err;
         if (isOverloadOrRateLimitError(err)) {
           stageHitOverload = true;
+        }
+        if (isModelNotFoundError(err) && hasNextStage) {
+          const nextModel = modelQueue[stageIdx + 1].model;
+          const rawDetail = sanitizeUpstreamDetail(getErrorText(err), [providerCfg.apiKey]);
+          console.warn(
+            `[AI upstream 404] provider=${providerCfg.id} model=${stage.model} -> fallback=${nextModel} detail=${rawDetail}`
+          );
+          markModelOverloaded(stage.model);
+          break;
         }
         const retryable = isRetryableGeminiError(err);
         if (!retryable) {
@@ -498,7 +581,7 @@ async function generateContentWithRetry(
         if (attempt < stage.maxAttempts) {
           const baseDelay = 1200 * Math.pow(2, attempt - 1);
           const jitter = Math.floor(Math.random() * 500);
-          await sleep(baseDelay + jitter);
+          await sleep(baseDelay + jitter, signal);
         }
       }
     }
@@ -516,9 +599,19 @@ async function generateStructuredJsonWithRetry(
   validate: (parsed: Record<string, unknown>) => boolean,
   options?: GeminiExecutionOptions
 ): Promise<{ parsed: Record<string, unknown>; modelUsed: ModelUsedLabel }> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+  }
   const providerCfg = getActiveProviderConfig();
-  const callModel = getModelCaller(providerCfg);
-  const primaryModel = normalizeGeminiModel(options?.model);
+  if (providerCfg.id === 'none') {
+    throw new GeminiServiceError(
+      'Modo sem IA (0 tokens) ativo. Configure um provedor em "Backup & Configurações › Provedor de IA" para usar recursos de IA.',
+      { statusCode: 409, isTransient: false, modelTried: '' }
+    );
+  }
+  const callModel = getModelCaller(providerCfg, signal);
+  const primaryModel = normalizeRequestedModel(options?.model, providerCfg);
   const allowFallback = options?.allowFallback !== false;
   const modelQueue = buildModelExecutionQueue(
     primaryModel,
@@ -527,12 +620,17 @@ async function generateStructuredJsonWithRetry(
   );
 
   let lastError: unknown;
-  let lastModel: GeminiModelId = primaryModel;
-  const modelsTried: GeminiModelId[] = [];
+  let lastModel: AIModelId = primaryModel;
+  const modelsTried: AIModelId[] = [];
 
-  for (const stage of modelQueue) {
+  for (let stageIdx = 0; stageIdx < modelQueue.length; stageIdx++) {
+    const stage = modelQueue[stageIdx];
+    const hasNextStage = stageIdx < modelQueue.length - 1;
+    if (signal?.aborted) {
+      throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+    }
     if (stage.pauseBeforeMs) {
-      await sleep(stage.pauseBeforeMs);
+      await sleep(stage.pauseBeforeMs, signal);
     }
     lastModel = stage.model;
     if (!modelsTried.includes(stage.model)) {
@@ -542,6 +640,9 @@ async function generateStructuredJsonWithRetry(
     let stageHitOverload = false;
 
     for (let attempt = 1; attempt <= stage.maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw new DOMException('Requisição cancelada pelo cliente.', 'AbortError');
+      }
       try {
         const { text, modelLabel } = await callModel(effectiveParams, stage.model);
         const parsed = extractAndParseJsonObject(text);
@@ -551,9 +652,21 @@ async function generateStructuredJsonWithRetry(
         clearModelOverload(stage.model);
         return { parsed, modelUsed: modelLabel };
       } catch (err) {
+        if (signal?.aborted || isAbortError(err)) {
+          throw err;
+        }
         lastError = err;
         if (isOverloadOrRateLimitError(err)) {
           stageHitOverload = true;
+        }
+        if (isModelNotFoundError(err) && hasNextStage) {
+          const nextModel = modelQueue[stageIdx + 1].model;
+          const rawDetail = sanitizeUpstreamDetail(getErrorText(err), [providerCfg.apiKey]);
+          console.warn(
+            `[AI upstream 404] provider=${providerCfg.id} model=${stage.model} -> fallback=${nextModel} detail=${rawDetail}`
+          );
+          markModelOverloaded(stage.model);
+          break;
         }
         const retryable = isRetryableGeminiError(err);
         if (!retryable) {
@@ -563,7 +676,7 @@ async function generateStructuredJsonWithRetry(
           const baseDelay =
             err instanceof InvalidGeminiJsonError ? 900 * attempt : 1200 * Math.pow(2, attempt - 1);
           const jitter = Math.floor(Math.random() * 500);
-          await sleep(baseDelay + jitter);
+          await sleep(baseDelay + jitter, signal);
         }
       }
     }
@@ -634,30 +747,36 @@ export async function convertSinglePdfPageToMarkdownWithGemini(
   singlePagePdfBase64: string,
   originalPageNumber: number,
   pageReasons: string[],
-  options?: GeminiExecutionOptions
+  options?: GeminiExecutionOptions,
+  localDraftMarkdown?: string
 ): Promise<{
   markdown: string;
   modelUsed: ModelUsedLabel;
 }> {
   const detectedSummary =
     pageReasons.length > 0 ? pageReasons.join(', ') : 'formulas, tables, figures';
+  const trimmedDraft = (localDraftMarkdown || '').trim().slice(0, 12_000);
+  const draftBlock = trimmedDraft
+    ? `\n\nLOCAL TEXT DRAFT OF PAGE ${originalPageNumber} (use as verbatim prose anchor — DO NOT omit, truncate, or summarize body paragraphs; focus your corrections on formulas, tables, figures, and broken glyphs):\n<<<DRAFT>>>\n${trimmedDraft}\n<<<END_DRAFT>>>`
+    : '';
 
-  const prompt = `You are a precision scientific document transcriber converting THIS SINGLE PAGE (page ${originalPageNumber} of a research paper; detected elements: ${detectedSummary}) into clean GitHub-Flavored Markdown (.md).
+  const prompt = `You are a precision scientific document transcriber converting THIS SINGLE PAGE (page ${originalPageNumber} of a research paper; detected elements: ${detectedSummary}) into clean GitHub-Flavored Markdown (.md) rendered with remark-gfm + rehype-katex.
 
 CRITICAL TRANSCRIPTION RULES:
-1. MATHEMATICAL FORMULAS & CALCULATIONS (HIGHEST PRIORITY): Transcribe EVERY SINGLE mathematical formula, equation, derivation, inline symbol, variable, subscript, superscript, fraction, integral, summation, matrix, and statistical expression using exact LaTeX:
-   - Inline math: $...$ (e.g., $\\alpha$, $f(x) = \\sum_{i=1}^{n} w_i x_i$)
-   - Display/numbered equations: $$...$$ on their own lines, preserving equation numbers like \\tag{1} or (1)
+1. MATHEMATICAL FORMULAS & CALCULATIONS (HIGHEST PRIORITY): Transcribe EVERY SINGLE mathematical formula, equation, derivation, inline symbol, variable, subscript, superscript, fraction, integral, summation, matrix, and statistical expression using strict KaTeX-compatible LaTeX:
+   - Inline math: $...$ with NO leading/trailing spaces inside delimiters (e.g., $\\alpha$, $f(x) = \\sum_{i=1}^{n} w_i x_i$; NEVER write $ x $).
+   - Display/numbered equations: $$ on its OWN line before and after the formula (\\n$$\\n...\\n$$\\n), preserving equation numbers like \\tag{1}.
+   - Inside Markdown table cells, NEVER use a raw pipe | inside $...$ (use \\mid for conditional probability $P(A \\mid B)$ and \\Vert for norms $\\Vert x \\Vert$).
    - NEVER flatten formulas into broken Unicode or omit symbols.
 2. FIGURES, CHARTS, DIAGRAMS & IMAGES: For EVERY figure, plot, architecture diagram, flowchart, or embedded image on this page:
    - Preserve the exact figure caption (e.g., **Figure 2: ...**).
-   - If the figure/chart contains readable numbers, axis ticks, percentages, or comparisons, transcribe those values into a clean GitHub-Flavored Markdown table.
+   - If the figure/chart contains readable numbers, axis ticks, percentages, or comparisons, transcribe those values into a valid GitHub-Flavored Markdown table.
    - Add a concise, objective visual transcription block starting with "> **[Figura]**:" describing the visual structure, components, flow, axes, and key trends so zero visual information is lost.
-3. TABLES: Reconstruct ALL tables as valid GitHub-Flavored Markdown tables (| Col 1 | Col 2 |) preserving exact numeric values, decimals, percentages, standard deviations, headers, and units.
+3. TABLES: Reconstruct ALL tables as valid GitHub-Flavored Markdown tables (| Col 1 | Col 2 | with a | --- | --- | separator row and identical column count on every row). NEVER emit HTML <table> or <br> tags.
 4. VERBATIM PROSE & HEADINGS: Preserve ALL body paragraphs, headings (## / ###), and lists on this page faithfully without summarizing or skipping text. Repair line-break hyphenated words and corrupted font glyphs.
 5. ZERO LINKS: NEVER output Markdown hyperlinks ([text](url) or <url>). If a URL or DOI is visibly printed on this page, write it strictly as plain unlinked text.
 6. Exclude repetitive running page headers/footers and standalone page numbers.
-7. Output ONLY the raw Markdown for this single page — do NOT wrap the response in JSON or outer \`\`\`markdown fences.`;
+7. Output ONLY the raw Markdown for this single page — do NOT wrap the response in JSON or outer \`\`\`markdown fences.${draftBlock}`;
 
   const { response, modelUsed } = await generateContentWithRetry(
     {
@@ -672,6 +791,9 @@ CRITICAL TRANSCRIPTION RULES:
           { text: prompt },
         ],
       },
+      config: {
+        temperature: 0.1,
+      },
     },
     options
   );
@@ -680,12 +802,22 @@ CRITICAL TRANSCRIPTION RULES:
   if (/^```(?:markdown|md)\s*\n/i.test(md) && /\n```\s*$/.test(md)) {
     md = md.replace(/^```(?:markdown|md)\s*\n/i, '').replace(/\n```\s*$/, '').trim();
   }
-  if (md.length < 10) {
+  const validation = validateRefinedPageMarkdown(md);
+  if (!validation.ok) {
     throw new Error(
-      `O modelo retornou transcrição vazia para a página ${originalPageNumber} do PDF.`
+      `Transcrição inválida retornada para a página ${originalPageNumber} do PDF (${validation.reason}).`
     );
   }
   return { markdown: md, modelUsed };
+}
+
+/**
+ * Validates that an AI-transcribed single PDF page is usable Markdown rather than
+ * an empty string, a model refusal, or broken unbalanced display-math delimiters.
+ */
+export function validateRefinedPageMarkdown(md: string): { ok: boolean; reason?: string } {
+  const res = evaluateAiPageReplacement({ localPageMd: '', rawAiPageMd: md });
+  return res.accepted ? { ok: true } : { ok: false, reason: res.reason };
 }
 
 function formatBaselineTetradForPrompt(items: TetradItem[]): string {
@@ -788,7 +920,7 @@ export async function extractMissingSectionsFromMarkdownWithGemini(
       resultsText: '',
       conclusionText: '',
       hasExplicitConclusion: false,
-      modelUsed: normalizeGeminiModel(options?.model),
+      modelUsed: normalizeRequestedModel(options?.model),
     };
   }
 
@@ -1107,8 +1239,8 @@ STRICT RULES:
     !q1Pass || !q2Pass
       ? 'out_of_scope'
       : validScopes.has(rawScope)
-      ? rawScope
-      : 'single_task';
+        ? rawScope
+        : 'single_task';
 
   const classification: ArticleClassification = {
     q1Pass,
@@ -1120,26 +1252,26 @@ STRICT RULES:
 
   const tetradSignals = Array.isArray(parsed.tetradSignals)
     ? parsed.tetradSignals
-        .filter((s: Record<string, unknown>) => validQuadrants.has(String(s.quadrant).toLowerCase()))
-        .map((s: Record<string, unknown>) => ({
-          quadrant: String(s.quadrant).toLowerCase() as TetradQuadrant,
-          category: s.category ? String(s.category) : undefined,
-          item: String(s.item || ''),
-          relation: validRelations.has(String(s.relation))
-            ? (String(s.relation) as 'reinforces' | 'expands' | 'new')
-            : 'reinforces',
-          evidence: String(s.evidence || ''),
-        }))
+      .filter((s: Record<string, unknown>) => validQuadrants.has(String(s.quadrant).toLowerCase()))
+      .map((s: Record<string, unknown>) => ({
+        quadrant: String(s.quadrant).toLowerCase() as TetradQuadrant,
+        category: s.category ? String(s.category) : undefined,
+        item: String(s.item || ''),
+        relation: validRelations.has(String(s.relation))
+          ? (String(s.relation) as 'reinforces' | 'expands' | 'new')
+          : 'reinforces',
+        evidence: String(s.evidence || ''),
+      }))
     : [];
 
   const tableSignals = Array.isArray(parsed.tableSignals)
     ? parsed.tableSignals.map((t: Record<string, unknown>) => ({
-        code: String(t.code || 'A1').toUpperCase(),
-        suggestedTitle: t.suggestedTitle ? String(t.suggestedTitle) : undefined,
-        challengeEvidence: String(t.challengeEvidence || ''),
-        opportunityEvidence: String(t.opportunityEvidence || ''),
-        requiresTextUpdate: Boolean(t.requiresTextUpdate),
-      }))
+      code: String(t.code || 'A1').toUpperCase(),
+      suggestedTitle: t.suggestedTitle ? String(t.suggestedTitle) : undefined,
+      challengeEvidence: String(t.challengeEvidence || ''),
+      opportunityEvidence: String(t.opportunityEvidence || ''),
+      requiresTextUpdate: Boolean(t.requiresTextUpdate),
+    }))
     : [];
 
   const summary = String(parsed.summary || '').trim();
@@ -1256,10 +1388,10 @@ export async function synthesizeTetradAndTable(
       compositeScore: a.scoreBreakdown?.totalScore,
       coherence: a.questionValidation?.coherence
         ? {
-            overallStatus: a.questionValidation.coherence.overallStatus,
-            overallSummary: a.questionValidation.coherence.overallSummary,
-            coherenceGaps: a.questionValidation.coherence.coherenceGaps,
-          }
+          overallStatus: a.questionValidation.coherence.overallStatus,
+          overallSummary: a.questionValidation.coherence.overallSummary,
+          coherenceGaps: a.questionValidation.coherence.coherenceGaps,
+        }
         : undefined,
       validatedAnswers: (a.questionValidation?.answers || []).slice(0, 8).map((ans) => ({
         code: ans.questionCode,
@@ -1268,10 +1400,10 @@ export async function synthesizeTetradAndTable(
       })),
       classification: a.analysis?.classification
         ? {
-            q1Pass: a.analysis.classification.q1Pass,
-            q2Pass: a.analysis.classification.q2Pass,
-            discussionScope: a.analysis.classification.discussionScope,
-          }
+          q1Pass: a.analysis.classification.q1Pass,
+          q2Pass: a.analysis.classification.q2Pass,
+          discussionScope: a.analysis.classification.discussionScope,
+        }
         : undefined,
       summary: a.analysis?.originalEnglish?.summary || a.analysis?.summary || undefined,
       keyPoints: a.analysis?.originalEnglish?.keyPoints || a.analysis?.keyPoints || undefined,
@@ -1511,254 +1643,6 @@ const VALIDATION_FIELD_PROMPT_LABELS: Record<ValidationFieldKey, string> = {
   conclusion: 'Conclusion',
 };
 
-export interface ValidateArticleQuestionsInput {
-  article: {
-    title?: string;
-    abstract?: string;
-    keywords?: string;
-    introductionText?: string;
-    methodologyText?: string;
-    resultsText?: string;
-    resumeText?: string;
-    conclusionText?: string;
-  };
-  questions: ValidationQuestion[];
-  defaultFields: ValidationFieldKey[];
-}
-
-export async function validateArticleQuestions(
-  input: ValidateArticleQuestionsInput,
-  options?: GeminiExecutionOptions
-): Promise<{
-  answers: QuestionValidationAnswer[];
-  fieldsEvaluated: ValidationFieldKey[];
-  modelUsed: ModelUsedLabel;
-}> {
-  const activeQuestions = input.questions.filter((q) => q.enabled && q.text.trim().length > 0);
-  if (activeQuestions.length === 0) {
-    throw new Error('Enable or add at least one validation question before running.');
-  }
-
-  const normalizeFields = (raw?: ValidationFieldKey[]): ValidationFieldKey[] => {
-    if (!Array.isArray(raw)) return [];
-    const unique: ValidationFieldKey[] = [];
-    for (const f of raw) {
-      if (ALL_VALIDATION_FIELDS.includes(f) && !unique.includes(f)) {
-        unique.push(f);
-      }
-    }
-    return unique;
-  };
-
-  const defaultFields = normalizeFields(input.defaultFields);
-
-  const sectionContent: Record<ValidationFieldKey, string> = {
-    title: String(input.article.title || '').trim().slice(0, 2000),
-    abstract: String(input.article.abstract || '').trim().slice(0, 15000),
-    keywords: String(input.article.keywords || '').trim().slice(0, 2500),
-    introduction: String(input.article.introductionText || '').trim().slice(0, 45000),
-    methodology: String(input.article.methodologyText || '').trim().slice(0, 45000),
-    results: String(input.article.resultsText || '').trim().slice(0, 45000),
-    resume: String(input.article.resumeText || '').trim().slice(0, 25000),
-    conclusion: String(input.article.conclusionText || '').trim().slice(0, 45000),
-  };
-
-  const effectiveFieldsByQuestion = new Map<string, ValidationFieldKey[]>();
-  const unionFields = new Set<ValidationFieldKey>();
-  let anyUnrestricted = false;
-
-  for (const q of activeQuestions) {
-    const override = normalizeFields(q.fieldsOverride);
-    const chosen = override.length > 0 ? override : defaultFields;
-    effectiveFieldsByQuestion.set(q.id, chosen);
-    if (chosen.length === 0) {
-      anyUnrestricted = true;
-    } else {
-      chosen.forEach((f) => unionFields.add(f));
-    }
-  }
-
-  const allowedSectionKeys: ValidationFieldKey[] = anyUnrestricted
-    ? ALL_VALIDATION_FIELDS.filter((f) => sectionContent[f].length > 0)
-    : ALL_VALIDATION_FIELDS.filter((f) => unionFields.has(f));
-
-  const populatedAllowedKeys = allowedSectionKeys.filter((f) => sectionContent[f].length > 0);
-
-  // If literally none of the requested sections have content, return an honest deterministic answer without calling the LLM
-  if (populatedAllowedKeys.length === 0) {
-    const missingList = allowedSectionKeys.length > 0 ? allowedSectionKeys : ALL_VALIDATION_FIELDS;
-    const missingLabels = missingList.map((f) => VALIDATION_FIELD_PROMPT_LABELS[f]).join(', ');
-    return {
-      answers: activeQuestions.map((q) => {
-        const reqFields = effectiveFieldsByQuestion.get(q.id) || [];
-        return {
-          questionId: q.id,
-          questionCode: q.code,
-          questionTextSnapshot: q.text.trim(),
-          verdict: 'no',
-          justification: `None of the selected sections (${missingLabels}) contain available text for this article. Scrape the article, upload a PDF, or select additional sections.`,
-          evidenceQuote: '',
-          evidenceSection: 'none',
-          missingRequestedSections: reqFields.length > 0 ? reqFields : missingList,
-        };
-      }),
-      fieldsEvaluated: [],
-      modelUsed: normalizeGeminiModel(options?.model),
-    };
-  }
-
-  const sectionsBlock = populatedAllowedKeys
-    .map((key) => `=== SECTION: ${key.toUpperCase()} (${VALIDATION_FIELD_PROMPT_LABELS[key]}) ===\n${sectionContent[key]}`)
-    .join('\n\n');
-
-  const questionsBlock = activeQuestions
-    .map((q) => {
-      const reqFields = effectiveFieldsByQuestion.get(q.id) || [];
-      const scopeDesc =
-        reqFields.length === 0
-          ? `ALL AVAILABLE SECTIONS (${populatedAllowedKeys.join(', ')})`
-          : `STRICTLY ONLY: ${reqFields.join(', ')}`;
-      const missingForQ =
-        reqFields.length > 0 ? reqFields.filter((f) => sectionContent[f].length === 0) : [];
-      return [
-        `- ID: "${q.id}" | Code: "${q.code}"`,
-        `  Question: ${q.text.trim()}`,
-        q.criteria?.trim() ? `  Acceptance Criteria: ${q.criteria.trim()}` : null,
-        `  Permitted Sections: ${scopeDesc}`,
-        missingForQ.length > 0
-          ? `  Note: These requested sections are EMPTY in this article: ${missingForQ.join(', ')}`
-          : null,
-      ]
-        .filter(Boolean)
-        .join('\n');
-    })
-    .join('\n\n');
-
-  const systemInstruction = `You are a rigorous Systematic Literature Review (SLR) screening validator.
-Your task is to evaluate whether a scientific article answers each user-defined research/screening question strictly based on the article sections provided.
-
-STRICT RULES:
-1. Evaluate EACH question independently using ONLY its Permitted Sections. Never rely on external knowledge or sections not permitted for that question.
-2. Choose one of three verdicts:
-   - "yes": The permitted sections clearly and directly answer or satisfy the question.
-   - "partial": The permitted sections address the question only indirectly, partially, superficially, or with limited evidence.
-   - "no": The permitted sections do NOT answer the question, contradict it, or lack sufficient text to verify it.
-3. Write "justification" strictly in clear, objective academic English (1 to 3 sentences), citing concrete reasons from the permitted text. If key requested sections are missing/empty, explicitly note that.
-4. Provide "evidenceQuote": a short verbatim excerpt (1 to 2 sentences, in the original language of the article) taken directly from the permitted section(s) that best supports your verdict. Leave empty ("") ONLY if no supporting quote exists.
-5. Provide "evidenceSection": exact key among "title", "abstract", "keywords", "resume", "conclusion", "methodology", "multiple" (if combining 2+ permitted sections), or "none" (if no evidence found).
-6. Return an entry for EVERY question ID listed.`;
-
-  const prompt = `ARTICLE SECTIONS PROVIDED:
-${sectionsBlock}
-
-QUESTIONS TO VALIDATE:
-${questionsBlock}
-
-Return a JSON object containing an "answers" array with one item per question ID. Write all justifications strictly in academic English.`;
-
-  const { parsed, modelUsed } = await generateStructuredJsonWithRetry(
-    {
-      contents: prompt,
-      config: {
-        systemInstruction,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            answers: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  questionId: { type: Type.STRING },
-                  verdict: {
-                    type: Type.STRING,
-                    description: 'Must be exactly one of: yes, partial, no',
-                  },
-                  justification: {
-                    type: Type.STRING,
-                    description: 'Objective academic English justification.',
-                  },
-                  evidenceQuote: {
-                    type: Type.STRING,
-                    description: 'Verbatim excerpt extracted from the permitted article sections.',
-                  },
-                  evidenceSection: {
-                    type: Type.STRING,
-                    description:
-                      'Exact section key: title, abstract, keywords, resume, conclusion, methodology, multiple, or none.',
-                  },
-                },
-                required: [
-                  'questionId',
-                  'verdict',
-                  'justification',
-                  'evidenceQuote',
-                  'evidenceSection',
-                ],
-              },
-            },
-          },
-          required: ['answers'],
-        },
-      },
-    },
-    (obj) => Array.isArray(obj.answers) && obj.answers.length > 0,
-    options
-  );
-
-  const rawAnswers = Array.isArray(parsed.answers)
-    ? (parsed.answers as Array<Record<string, unknown>>)
-    : [];
-  const answerById = new Map<string, Record<string, unknown>>();
-  rawAnswers.forEach((item) => {
-    const id = String(item?.questionId || '').trim();
-    if (id) answerById.set(id, item);
-  });
-
-  const validSections = new Set<string>([...ALL_VALIDATION_FIELDS, 'multiple', 'none']);
-
-  const normalizedAnswers: QuestionValidationAnswer[] = activeQuestions.map((q, idx) => {
-    const raw = answerById.get(q.id) || rawAnswers[idx] || {};
-    const rawVerdict = String(raw.verdict || '').toLowerCase().trim();
-    const verdict: ValidationVerdict =
-      rawVerdict === 'yes' || rawVerdict === 'sim'
-        ? 'yes'
-        : rawVerdict === 'partial' || rawVerdict === 'parcial'
-        ? 'partial'
-        : 'no';
-
-    const rawSec = String(raw.evidenceSection || 'none').toLowerCase().trim();
-    const evidenceSection = (
-      validSections.has(rawSec) ? rawSec : 'none'
-    ) as QuestionValidationAnswer['evidenceSection'];
-
-    const reqFields = effectiveFieldsByQuestion.get(q.id) || [];
-    const missingRequestedSections =
-      reqFields.length > 0 ? reqFields.filter((f) => sectionContent[f].length === 0) : [];
-
-    return {
-      questionId: q.id,
-      questionCode: q.code,
-      questionTextSnapshot: q.text.trim(),
-      verdict,
-      justification:
-        String(raw.justification || '').trim() ||
-        'Unable to generate a detailed justification for this question.',
-      evidenceQuote: String(raw.evidenceQuote || '').trim(),
-      evidenceSection,
-      missingRequestedSections:
-        missingRequestedSections.length > 0 ? missingRequestedSections : undefined,
-    };
-  });
-
-  return {
-    answers: normalizedAnswers,
-    fieldsEvaluated: populatedAllowedKeys,
-    modelUsed,
-  };
-}
-
 // ============================================================================
 // Unified Validator: Custom Research Questions + Full-Article Scientific Coherence
 // ============================================================================
@@ -1872,23 +1756,23 @@ export async function validateArticleUnified(
       coherence:
         activeCriteria.length > 0
           ? {
-              overallStatus: 'incoherent',
-              overallSummary:
-                'Insufficient article text to evaluate methodological and empirical coherence.',
-              dimensions: activeCriteria.map((c) => ({
-                criterionId: c.id,
-                code: c.code,
-                label: c.label,
-                status: 'incoherent',
-                justification: 'No text available in this article to inspect.',
-                evidenceQuote: '',
-                evidenceSection: 'none',
-              })),
-              coherenceGaps: ['Full Markdown document and abstract sections are missing.'],
-            }
+            overallStatus: 'incoherent',
+            overallSummary:
+              'Insufficient article text to evaluate methodological and empirical coherence.',
+            dimensions: activeCriteria.map((c) => ({
+              criterionId: c.id,
+              code: c.code,
+              label: c.label,
+              status: 'incoherent',
+              justification: 'No text available in this article to inspect.',
+              evidenceQuote: '',
+              evidenceSection: 'none',
+            })),
+            coherenceGaps: ['Full Markdown document and abstract sections are missing.'],
+          }
           : undefined,
       fieldsEvaluated: [],
-      modelUsed: normalizeGeminiModel(options?.model),
+      modelUsed: normalizeRequestedModel(options?.model),
     };
   }
 
@@ -1925,8 +1809,8 @@ export async function validateArticleUnified(
   const articleContentBlock = useStrictlySelectedExtractedSections
     ? selectedExtractedBlock
     : hasFullMarkdown
-    ? `${selectedExtractedBlock ? `${selectedExtractedBlock}\n\n` : ''}=== FULL ARTICLE MARKDOWN (.MD) DOCUMENT (COMPLETE PAPER INCLUDING HEADINGS, TABLES, FORMULAS, DISCUSSION & LIMITATIONS) ===\n${fullMarkdownBody}`
-    : selectedExtractedBlock;
+      ? `${selectedExtractedBlock ? `${selectedExtractedBlock}\n\n` : ''}=== FULL ARTICLE MARKDOWN (.MD) DOCUMENT (COMPLETE PAPER INCLUDING HEADINGS, TABLES, FORMULAS, DISCUSSION & LIMITATIONS) ===\n${fullMarkdownBody}`
+      : selectedExtractedBlock;
 
   const questionsBlock = activeQuestions
     .map((q) => {
@@ -2132,8 +2016,8 @@ Return valid JSON adhering strictly to the schema.`;
 
     const rawGaps = Array.isArray(rawCoh.coherenceGaps)
       ? (rawCoh.coherenceGaps as unknown[])
-          .map((g) => String(g || '').trim())
-          .filter(Boolean)
+        .map((g) => String(g || '').trim())
+        .filter(Boolean)
       : [];
 
     coherence = {
@@ -2180,9 +2064,8 @@ Output strictly in crisp academic English:
 - suggestedBuckets: 3 to 6 framework buckets or quadrants (e.g., taxonomy categories, 4 quadrants, or lifecycle axes) with title + subtitle.
 - suggestedQuestions: 3 to 5 screening/validation research questions (code Q1..Qn, text, criteria) to check whether candidate papers rigorously address and extend this topic.`;
 
-  const prompt = `${input.researchTopic ? `Project Topic: ${input.researchTopic}\n` : ''}${
-    input.researchObjective ? `Project Objective: ${input.researchObjective}\n` : ''
-  }Filename: ${input.filename}
+  const prompt = `${input.researchTopic ? `Project Topic: ${input.researchTopic}\n` : ''}${input.researchObjective ? `Project Objective: ${input.researchObjective}\n` : ''
+    }Filename: ${input.filename}
 
 ANCHOR PAPER TEXT EXCERPT:
 ${excerpt}
@@ -2260,28 +2143,28 @@ Extract the structured conceptual framework JSON.`;
       : [],
     suggestedColumns: Array.isArray(parsed.suggestedColumns)
       ? (parsed.suggestedColumns as Array<Record<string, unknown>>)
-          .map((c) => ({
-            label: String(c.label || '').trim(),
-            description: String(c.description || '').trim(),
-          }))
-          .filter((c) => c.label.length > 0)
+        .map((c) => ({
+          label: String(c.label || '').trim(),
+          description: String(c.description || '').trim(),
+        }))
+        .filter((c) => c.label.length > 0)
       : [],
     suggestedBuckets: Array.isArray(parsed.suggestedBuckets)
       ? (parsed.suggestedBuckets as Array<Record<string, unknown>>)
-          .map((b) => ({
-            title: String(b.title || '').trim(),
-            subtitle: String(b.subtitle || '').trim(),
-          }))
-          .filter((b) => b.title.length > 0)
+        .map((b) => ({
+          title: String(b.title || '').trim(),
+          subtitle: String(b.subtitle || '').trim(),
+        }))
+        .filter((b) => b.title.length > 0)
       : [],
     suggestedQuestions: Array.isArray(parsed.suggestedQuestions)
       ? (parsed.suggestedQuestions as Array<Record<string, unknown>>)
-          .map((q, i) => ({
-            code: String(q.code || `Q${i + 1}`).trim(),
-            text: String(q.text || '').trim(),
-            criteria: String(q.criteria || '').trim(),
-          }))
-          .filter((q) => q.text.length > 0)
+        .map((q, i) => ({
+          code: String(q.code || `Q${i + 1}`).trim(),
+          text: String(q.text || '').trim(),
+          criteria: String(q.criteria || '').trim(),
+        }))
+        .filter((q) => q.text.length > 0)
       : [],
   };
 }
@@ -2314,8 +2197,7 @@ export async function synthesizeCustomView(
   const articlesDigest = usableArticles
     .map((a) => {
       const parts = [
-        `[${a.id}] (Row ${a.rowIndex}) ${a.title} (${a.year || 'n.d.'}, ${a.venue || 'Unknown venue'}, Citations: ${
-          typeof a.citationCount === 'number' ? a.citationCount : 'n/a'
+        `[${a.id}] (Row ${a.rowIndex}) ${a.title} (${a.year || 'n.d.'}, ${a.venue || 'Unknown venue'}, Citations: ${typeof a.citationCount === 'number' ? a.citationCount : 'n/a'
         })`,
       ];
       if (a.abstract) parts.push(`Abstract: ${a.abstract.slice(0, 600)}`);
@@ -2534,15 +2416,15 @@ Return JSON with "changeSummary" and "items" array.`;
       const rawStatus = String(it.status || 'new').toLowerCase().trim();
       const status: SynthesisBoardEntry['status'] =
         rawStatus === 'baseline' ||
-        rawStatus === 'reinforced' ||
-        rawStatus === 'updated' ||
-        rawStatus === 'new'
+          rawStatus === 'reinforced' ||
+          rawStatus === 'updated' ||
+          rawStatus === 'new'
           ? rawStatus
           : 'new';
       const supporting = Array.isArray(it.supportingArticleIds)
         ? (it.supportingArticleIds as unknown[])
-            .map((id) => String(id).trim())
-            .filter((id) => validArticleIds.has(id))
+          .map((id) => String(id).trim())
+          .filter((id) => validArticleIds.has(id))
         : [];
       return {
         id: `bitem-${Date.now()}-${idx}`,

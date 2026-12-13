@@ -31,6 +31,7 @@ export type PdfIntegrityStatus =
 
 export type MarkdownSourceMode =
   | 'local_library'
+  | 'local_docling'
   | 'hybrid_ai'
   | 'ai_multimodal'
   | 'legacy_text';
@@ -55,6 +56,8 @@ export interface PdfExtractionDiagnostics {
   headingCount?: number;
   tableRowCount?: number;
   formulaCount?: number;
+  invalidFormulaCount?: number;
+  localEngine?: 'node_native' | 'docling';
   visualPagesDetected?: PdfVisualPageSignal[];
   aiRefinedPages?: number[];
   removedSpuriousLinksCount?: number;
@@ -81,22 +84,7 @@ export interface RawArticleRecord {
   downloadedAt: string;
 }
 
-export type GeminiModelId =
-  | 'gemini-4-neon'
-  | 'gemini-4-hydrogen'
-  | 'gemini-4-argon'
-  | 'gemini-3.5-flash-lite'
-  | 'gemini-flash-latest'
-  | 'gemini-flash-lite-latest';
-
-export const ALL_GEMINI_MODEL_IDS: readonly GeminiModelId[] = [
-  'gemini-4-neon',
-  'gemini-4-hydrogen',
-  'gemini-4-argon',
-  'gemini-3.5-flash-lite',
-  'gemini-flash-latest',
-  'gemini-flash-lite-latest',
-] as const;
+export type AIModelId = string;
 
 export type BatchConcurrency = 1 | 2 | 3;
 
@@ -559,7 +547,7 @@ export interface ResearchWorkspaceState {
   sourceLabel: string;
   spreadsheetId?: string;
   selectedSheet?: string;
-  selectedModel?: GeminiModelId;
+  selectedModel?: AIModelId;
   allowModelFallback?: boolean;
   batchConcurrency?: BatchConcurrency;
   articles: ArticleRecord[];

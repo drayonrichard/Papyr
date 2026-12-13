@@ -13,6 +13,12 @@ import {
   LogOut,
   RotateCcw,
   X,
+  FolderSync,
+  FolderOpen,
+  Unlink,
+  ShieldCheck,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type { DriveBackupFile, LocalSnapshotRecord, ResearchProject } from '../types';
 import {
@@ -29,6 +35,7 @@ import {
 import {
   deleteDriveBackup,
   downloadDriveBackup,
+  isGoogleDriveConfigured,
   listDriveBackups,
   signInWithGoogleDrive,
   signOutGoogleDrive,
@@ -36,6 +43,18 @@ import {
   uploadCompressedBackupToDrive,
   type DriveAuthState,
 } from '../utils/googleDriveSync';
+import {
+  deleteBackupFromLocalFolder,
+  getSavedFolderSyncState,
+  linkLocalBackupFolder,
+  listLocalFolderBackups,
+  readBackupFromLocalFolder,
+  reauthorizeLocalBackupFolder,
+  saveBackupToLocalFolder,
+  unlinkLocalBackupFolder,
+  type LocalFolderBackupFile,
+  type LocalFolderSyncState,
+} from '../utils/localFolderSync';
 import { useI18n } from '../i18n/I18nContext';
 
 interface CloudBackupPanelProps {
@@ -47,6 +66,7 @@ interface CloudBackupPanelProps {
 type ConfirmAction =
   | { kind: 'restore_envelope'; label: string; envelope: FullBackupEnvelope }
   | { kind: 'delete_snapshot'; snapshot: LocalSnapshotRecord }
+  | { kind: 'delete_folder_file'; file: LocalFolderBackupFile }
   | { kind: 'delete_drive'; file: DriveBackupFile }
   | { kind: 'clear_cache' };
 
@@ -69,6 +89,19 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
   const [snapshots, setSnapshots] = useState<LocalSnapshotRecord[]>([]);
   const [snapshotLabel, setSnapshotLabel] = useState('');
 
+  // Local Synced Folder state (OneDrive / Google Drive Desktop / Local Folder)
+  const [folderState, setFolderState] = useState<LocalFolderSyncState>({
+    supported: true,
+    folderName: null,
+    permission: 'none',
+    lastSyncedAt: null,
+  });
+  const [folderFiles, setFolderFiles] = useState<LocalFolderBackupFile[]>([]);
+  const [isFolderBusy, setIsFolderBusy] = useState(false);
+
+  // Native Google Identity Services OAuth (Zero Firebase)
+  const driveConfigured = isGoogleDriveConfigured();
+  const [showDriveSetupGuide, setShowDriveSetupGuide] = useState(false);
   const [authState, setAuthState] = useState<DriveAuthState>({
     signedIn: false,
     hasDriveToken: false,
@@ -98,9 +131,28 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
     }
   }, []);
 
+  const refreshFolderMeta = useCallback(async () => {
+    try {
+      const state = await getSavedFolderSyncState();
+      setFolderState(state);
+      if (state.folderName && state.permission === 'granted') {
+        const files = await listLocalFolderBackups();
+        setFolderFiles(files);
+      } else {
+        setFolderFiles([]);
+      }
+    } catch {
+      // Ignore transient folder query error
+    }
+  }, []);
+
   useEffect(() => {
     void refreshLocalMeta();
   }, [refreshLocalMeta, projects]);
+
+  useEffect(() => {
+    void refreshFolderMeta();
+  }, [refreshFolderMeta]);
 
   useEffect(() => {
     return subscribeDriveAuth((next) => {
@@ -108,23 +160,37 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
     });
   }, []);
 
-  const handleRefreshDriveList = useCallback(async () => {
-    setErrorMsg(null);
-    setIsDriveBusy(true);
-    try {
-      const files = await listDriveBackups();
-      setDriveFiles(files);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : pick('Erro ao listar backups no Google Drive.', 'Failed to list Google Drive backups.')
-      );
-    } finally {
-      setIsDriveBusy(false);
-    }
-  }, [pick]);
+  const mapFolderError = useCallback(
+    (err: unknown, fallbackPt: string, fallbackEn: string): string => {
+      if (err instanceof Error) {
+        if (err.message === 'IFRAME_BLOCKED') {
+          return pick(
+            'A seleção direta de pasta local é bloqueada dentro de iframes de pré-visualização. Abra o Papyr diretamente na aba do navegador (ex.: http://localhost:15547) ou use "Baixar Backup (.papyr.json.gz)" acima.',
+            'Direct local folder selection is blocked inside preview iframes. Open Papyr directly in its own browser tab (e.g., http://localhost:15547) or use "Download Backup (.papyr.json.gz)" above.'
+          );
+        }
+        if (err.message === 'UNSUPPORTED_BROWSER') {
+          return pick(
+            'Este navegador não suporta a API de acesso a pastas locais. Utilize Chrome ou Edge, ou exporte o arquivo .papyr.json.gz manualmente.',
+            'This browser does not support the File System Access API. Use Chrome or Edge, or export the .papyr.json.gz file manually.'
+          );
+        }
+        if (err.message === 'FOLDER_PERMISSION_DENIED') {
+          return pick(
+            'Permissão de leitura/escrita na pasta local negada. Clique em "Reautorizar Pasta" para conceder acesso novamente.',
+            'Read/write permission for the local folder was denied. Click "Reauthorize Folder" to grant access again.'
+          );
+        }
+        return err.message;
+      }
+      return pick(fallbackPt, fallbackEn);
+    },
+    [pick]
+  );
 
+  // ============================================================================
+  // Tier 1: Local File Download / Restore & IndexedDB Snapshots
+  // ============================================================================
   const handleDownloadCompressedFile = async () => {
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -228,6 +294,171 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
     }
   };
 
+  // ============================================================================
+  // Tier 2: Local Synced Folder (File System Access API — Zero Login)
+  // ============================================================================
+  const handleLinkFolder = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setIsFolderBusy(true);
+    try {
+      const next = await linkLocalBackupFolder();
+      if (!next) return; // User cancelled picker
+      setFolderState(next);
+      if (next.permission === 'granted') {
+        const files = await listLocalFolderBackups();
+        setFolderFiles(files);
+        setNoticeMsg(
+          pick(
+            `Pasta "${next.folderName}" vinculada para backups locais diretos.`,
+            `Folder "${next.folderName}" linked for direct local backups.`
+          )
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        mapFolderError(err, 'Não foi possível vincular a pasta local.', 'Could not link local folder.')
+      );
+    } finally {
+      setIsFolderBusy(false);
+    }
+  };
+
+  const handleReauthorizeFolder = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setIsFolderBusy(true);
+    try {
+      const next = await reauthorizeLocalBackupFolder();
+      setFolderState(next);
+      if (next.permission === 'granted') {
+        const files = await listLocalFolderBackups();
+        setFolderFiles(files);
+        setNoticeMsg(
+          pick(
+            `Acesso à pasta "${next.folderName}" reautorizado.`,
+            `Access to folder "${next.folderName}" reauthorized.`
+          )
+        );
+      } else {
+        setErrorMsg(
+          pick(
+            'Permissão para acessar a pasta não foi concedida.',
+            'Permission to access the local folder was not granted.'
+          )
+        );
+      }
+    } catch (err) {
+      setErrorMsg(
+        mapFolderError(err, 'Erro ao reautorizar pasta local.', 'Failed to reauthorize local folder.')
+      );
+    } finally {
+      setIsFolderBusy(false);
+    }
+  };
+
+  const handleRefreshFolderList = async () => {
+    setErrorMsg(null);
+    setIsFolderBusy(true);
+    try {
+      await refreshFolderMeta();
+    } catch (err) {
+      setErrorMsg(
+        mapFolderError(err, 'Erro ao atualizar lista da pasta local.', 'Failed to refresh local folder list.')
+      );
+    } finally {
+      setIsFolderBusy(false);
+    }
+  };
+
+  const handleSaveToLocalFolder = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    setIsFolderBusy(true);
+    try {
+      const { bytes, rawBytes, compressedBytes, filename } = await buildCompressedWorkspaceBackup(
+        projects,
+        activeProjectId
+      );
+      const { syncedAt } = await saveBackupToLocalFolder(filename, bytes);
+      const files = await listLocalFolderBackups();
+      setFolderFiles(files);
+      setFolderState((prev) => ({ ...prev, permission: 'granted', lastSyncedAt: syncedAt }));
+      const ratio = rawBytes > 0 ? Math.round((1 - compressedBytes / rawBytes) * 100) : 0;
+      setNoticeMsg(
+        pick(
+          `Backup gravado em "${folderState.folderName}/${filename}" (${formatBytes(compressedBytes)}, ${ratio}% compactado).`,
+          `Backup written to "${folderState.folderName}/${filename}" (${formatBytes(compressedBytes)}, ${ratio}% compressed).`
+        )
+      );
+    } catch (err) {
+      setErrorMsg(
+        mapFolderError(err, 'Erro ao salvar backup na pasta local.', 'Failed to save backup to local folder.')
+      );
+    } finally {
+      setIsFolderBusy(false);
+    }
+  };
+
+  const handlePrepareFolderRestore = async (file: LocalFolderBackupFile) => {
+    setErrorMsg(null);
+    setIsFolderBusy(true);
+    try {
+      const bytes = await readBackupFromLocalFolder(file.name);
+      const envelope = await parseCompressedWorkspaceBackup(bytes);
+      setConfirmAction({
+        kind: 'restore_envelope',
+        label: `${folderState.folderName || 'Pasta Local'}/${file.name}`,
+        envelope,
+      });
+    } catch (err) {
+      setErrorMsg(
+        mapFolderError(err, 'Erro ao ler backup da pasta local.', 'Failed to read backup from local folder.')
+      );
+    } finally {
+      setIsFolderBusy(false);
+    }
+  };
+
+  const handleUnlinkFolder = async () => {
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    await unlinkLocalBackupFolder();
+    setFolderState({
+      supported: folderState.supported,
+      folderName: null,
+      permission: 'none',
+      lastSyncedAt: null,
+    });
+    setFolderFiles([]);
+    setNoticeMsg(
+      pick(
+        'Pasta local desvinculada (os arquivos já salvos no computador permanecem intactos).',
+        'Local folder unlinked (backup files already saved on disk remain untouched).'
+      )
+    );
+  };
+
+  // ============================================================================
+  // Tier 3: Optional Google Drive Native OAuth (Google Identity Services — Zero Firebase)
+  // ============================================================================
+  const handleRefreshDriveList = useCallback(async () => {
+    setErrorMsg(null);
+    setIsDriveBusy(true);
+    try {
+      const files = await listDriveBackups();
+      setDriveFiles(files);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : pick('Erro ao listar backups no Google Drive.', 'Failed to list Google Drive backups.')
+      );
+    } finally {
+      setIsDriveBusy(false);
+    }
+  }, [pick]);
+
   const handleSignInDrive = async () => {
     setErrorMsg(null);
     setNoticeMsg(null);
@@ -238,8 +469,8 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
       setDriveFiles(files);
       setNoticeMsg(
         pick(
-          'Conectado ao Google Drive com escopo restrito (apenas arquivos criados pelo app).',
-          'Connected to Google Drive with restricted scope (app-created files only).'
+          'Conectado ao Google Drive via OAuth nativo (escopo restrito apenas a arquivos criados pelo Papyr).',
+          'Connected to Google Drive via native OAuth (restricted scope for Papyr-created files only).'
         )
       );
     } catch (err) {
@@ -311,6 +542,9 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
     }
   };
 
+  // ============================================================================
+  // Unified Explicit Confirmation Handler
+  // ============================================================================
   const executeConfirmedAction = async () => {
     if (!confirmAction) return;
     const action = confirmAction;
@@ -332,6 +566,21 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
         await deleteLocalSnapshot(action.snapshot.id);
         await refreshLocalMeta();
         setNoticeMsg(pick('Snapshot local excluído.', 'Local snapshot deleted.'));
+      } else if (action.kind === 'delete_folder_file') {
+        setIsFolderBusy(true);
+        try {
+          await deleteBackupFromLocalFolder(action.file.name);
+          const files = await listLocalFolderBackups();
+          setFolderFiles(files);
+          setNoticeMsg(
+            pick(
+              `Arquivo "${action.file.name}" removido da pasta vinculada.`,
+              `File "${action.file.name}" removed from the linked folder.`
+            )
+          );
+        } finally {
+          setIsFolderBusy(false);
+        }
       } else if (action.kind === 'delete_drive') {
         setIsDriveBusy(true);
         try {
@@ -372,7 +621,12 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
             <AlertCircle className="w-4 h-4 shrink-0" />
             {errorMsg}
           </span>
-          <button type="button" onClick={() => setErrorMsg(null)}>
+          <button
+            type="button"
+            onClick={() => setErrorMsg(null)}
+            aria-label={pick('Fechar erro', 'Dismiss error')}
+            className="shrink-0"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
@@ -384,13 +638,18 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
             <CheckCircle2 className="w-4 h-4 shrink-0" />
             {noticeMsg}
           </span>
-          <button type="button" onClick={() => setNoticeMsg(null)}>
+          <button
+            type="button"
+            onClick={() => setNoticeMsg(null)}
+            aria-label={pick('Fechar aviso', 'Dismiss notice')}
+            className="shrink-0"
+          >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* 1. IndexedDB Browser Database Overview */}
+      {/* 1. IndexedDB Browser Database, File Export & Local Gzip Snapshots */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
         <div className="p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -398,15 +657,15 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
               <Database className="w-4 h-4 text-[#1D4ED8] shrink-0" />
               <h2 className="text-sm font-semibold">
                 {pick(
-                  'Banco de Dados do Navegador (IndexedDB) & Snapshots Compactados',
-                  'Browser Database (IndexedDB) & Compressed Snapshots'
+                  'Banco de Dados do Navegador (IndexedDB) & Snapshots Locais',
+                  'Browser Database (IndexedDB) & Local Snapshots'
                 )}
               </h2>
             </div>
-            <p className="text-xs text-[#475569]">
+            <p className="text-xs text-[#475569] max-w-2xl">
               {pick(
-                'Todos os projetos, artigos, critérios de coerência, visões customizadas e o cache bruto das APIs acadêmicas ficam salvos automaticamente no IndexedDB deste navegador.',
-                'All projects, articles, coherence criteria, custom views, and raw academic API search caches are automatically persisted in this browser’s IndexedDB.'
+                'Acesso local direto sem login: todos os projetos, artigos, critérios de coerência, visões customizadas e cache das APIs acadêmicas são gravados automaticamente no IndexedDB deste navegador.',
+                'Direct local-first access with no sign-in required: all projects, articles, coherence criteria, custom views, and academic API caches are saved automatically in this browser’s IndexedDB.'
               )}
             </p>
           </div>
@@ -416,7 +675,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
               type="button"
               disabled={isLocalBusy}
               onClick={() => void handleDownloadCompressedFile()}
-              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               {pick('Baixar Backup (.papyr.json.gz)', 'Download Backup (.papyr.json.gz)')}
@@ -432,7 +691,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
             >
               <Upload className="w-3.5 h-3.5 text-[#475569]" />
               {pick('Restaurar Arquivo (.gz / .json)', 'Restore File (.gz / .json)')}
@@ -468,7 +727,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmAction({ kind: 'clear_cache' })}
-                className="text-[11px] text-[#64748B] hover:text-[#B91C1C] underline"
+                className="text-[11px] text-[#64748B] hover:text-[#B91C1C] underline whitespace-nowrap shrink-0"
               >
                 {pick('Limpar', 'Clear')}
               </button>
@@ -487,7 +746,9 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[#0F172A] shrink-0">
               <HardDrive className="w-3.5 h-3.5 text-[#475569]" />
-              {pick('Snapshots Locais Gzip', 'Local Gzip Snapshots')} ({snapshots.length})
+              <span>
+                {pick('Snapshots Locais Gzip', 'Local Gzip Snapshots')} ({snapshots.length})
+              </span>
             </div>
             <div className="flex flex-1 items-center gap-2">
               <input
@@ -504,7 +765,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                 type="button"
                 disabled={isLocalBusy}
                 onClick={() => void handleSaveSnapshot()}
-                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
               >
                 <Archive className="w-3.5 h-3.5 text-[#1D4ED8]" />
                 {pick('Salvar Snapshot', 'Save Snapshot')}
@@ -513,15 +774,15 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
           </div>
 
           {snapshots.length > 0 && (
-            <div className="border border-[#E2E8F0] rounded-md divide-y divide-[#E2E8F0]">
+            <div className="border-t border-[#E2E8F0] divide-y divide-[#E2E8F0]">
               {snapshots.slice(0, 6).map((snap) => (
                 <div
                   key={snap.id}
-                  className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                 >
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="font-medium text-[#0F172A]">{snap.label}</span>
-                    <span className="ml-2 font-mono text-[11px] text-[#64748B]">
+                    <span className="font-mono tabular-nums text-[11px] text-[#64748B]">
                       {new Date(snap.createdAt).toLocaleString()} · {snap.projectCount}{' '}
                       {pick('proj.', 'proj.')} · {snap.articleCount}{' '}
                       {pick('art.', 'art.')} · {formatBytes(snap.compressedBytes)}
@@ -531,7 +792,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                     <button
                       type="button"
                       onClick={() => void handlePrepareSnapshotRestore(snap)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#1D4ED8] hover:underline whitespace-nowrap shrink-0"
                     >
                       <RotateCcw className="w-3 h-3" />
                       {pick('Restaurar', 'Restore')}
@@ -552,7 +813,201 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
         </div>
       </section>
 
-      {/* 2. Google Drive Compressed Cloud Backup */}
+      {/* 2. Local Synced Folder (OneDrive / Google Drive Desktop / Local Folder — Zero Login) */}
+      <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
+        <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-[#0F172A]">
+              <FolderSync className="w-4 h-4 text-[#1D4ED8] shrink-0" />
+              <h2 className="text-sm font-semibold">
+                {pick(
+                  'Sincronização por Pasta Local (OneDrive / Google Drive Desktop)',
+                  'Local Synced Folder (OneDrive / Google Drive Desktop)'
+                )}
+              </h2>
+            </div>
+            <p className="text-xs text-[#475569] max-w-2xl">
+              {pick(
+                'Vincule qualquer pasta do seu computador (como uma pasta sincronizada pelo OneDrive ou Google Drive Desktop) para gravar e restaurar backups .papyr.json.gz diretamente no disco, sem precisar de login ou chaves de nuvem.',
+                'Link any folder on your computer (such as a OneDrive or Google Drive Desktop synced directory) to save and restore .papyr.json.gz backups directly on disk, with zero login or cloud keys.'
+              )}
+            </p>
+            {folderState.folderName && (
+              <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B]">
+                <span className="font-mono font-medium text-[#0F172A]">
+                  {pick('Pasta vinculada:', 'Linked folder:')} {folderState.folderName}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={
+                    folderState.permission === 'granted'
+                      ? 'text-[#15803D] font-medium'
+                      : 'text-[#B45309] font-medium'
+                  }
+                >
+                  {folderState.permission === 'granted'
+                    ? pick('Acesso ativo', 'Access granted')
+                    : pick('Aguardando reautorização', 'Reauthorization needed')}
+                </span>
+                {folderState.lastSyncedAt && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">
+                      {pick('Último envio:', 'Last saved:')}{' '}
+                      {new Date(folderState.lastSyncedAt).toLocaleString()}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {!folderState.supported ? (
+              <span className="text-xs text-[#64748B]">
+                {pick(
+                  'Disponível em Chrome e Edge (use Baixar/Restaurar acima neste navegador).',
+                  'Available in Chrome and Edge (use Download/Restore above in this browser).'
+                )}
+              </span>
+            ) : !folderState.folderName ? (
+              <button
+                type="button"
+                disabled={isFolderBusy}
+                onClick={() => void handleLinkFolder()}
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                {pick('Vincular Pasta Local', 'Link Local Folder')}
+              </button>
+            ) : folderState.permission !== 'granted' ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleReauthorizeFolder()}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {pick('Reautorizar Pasta', 'Reauthorize Folder')}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleLinkFolder()}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#475569]" />
+                  {pick('Trocar Pasta', 'Change Folder')}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleUnlinkFolder()}
+                  className="inline-flex items-center gap-1 h-9 px-3 text-xs font-medium text-[#64748B] hover:text-[#B91C1C] border border-[#E2E8F0] rounded-md whitespace-nowrap shrink-0"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  {pick('Desvincular', 'Unlink')}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleSaveToLocalFolder()}
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#15803D] rounded-md hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  {isFolderBusy ? (
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <FolderSync className="w-3.5 h-3.5" />
+                  )}
+                  {pick('Salvar na Pasta Agora (.gz)', 'Save to Folder Now (.gz)')}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleRefreshFolderList()}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isFolderBusy ? 'animate-spin' : ''}`} />
+                  {pick('Atualizar', 'Refresh')}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleLinkFolder()}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#475569]" />
+                  {pick('Trocar Pasta', 'Change Folder')}
+                </button>
+                <button
+                  type="button"
+                  disabled={isFolderBusy}
+                  onClick={() => void handleUnlinkFolder()}
+                  className="inline-flex items-center gap-1 h-9 px-3 text-xs font-medium text-[#64748B] hover:text-[#B91C1C] border border-[#E2E8F0] rounded-md whitespace-nowrap shrink-0"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  {pick('Desvincular', 'Unlink')}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {folderState.folderName && folderState.permission === 'granted' && (
+          <div className="p-5">
+            {folderFiles.length === 0 ? (
+              <p className="text-xs text-[#64748B]">
+                {pick(
+                  `Nenhum arquivo .papyr.json.gz encontrado em "${folderState.folderName}" ainda. Clique em "Salvar na Pasta Agora (.gz)" para criar o primeiro backup.`,
+                  `No .papyr.json.gz archives found in "${folderState.folderName}" yet. Click "Save to Folder Now (.gz)" to write your first backup.`
+                )}
+              </p>
+            ) : (
+              <div className="divide-y divide-[#E2E8F0]">
+                {folderFiles.map((file) => (
+                  <div
+                    key={file.name}
+                    className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className="font-mono font-medium text-[#0F172A]">{file.name}</span>
+                      <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                        {new Date(file.lastModified).toLocaleString()} · {formatBytes(file.size)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isFolderBusy}
+                        onClick={() => void handlePrepareFolderRestore(file)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded hover:bg-[#DBEAFE] whitespace-nowrap shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        {pick('Restaurar', 'Restore')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isFolderBusy}
+                        onClick={() => setConfirmAction({ kind: 'delete_folder_file', file })}
+                        className="p-1 text-[#94A3B8] hover:text-[#B91C1C]"
+                        title={pick('Excluir arquivo da pasta', 'Delete file from folder')}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* 3. Optional Google Drive Compressed Cloud Backup (Native OAuth — Zero Firebase) */}
       <section className="bg-white border border-[#E2E8F0] rounded-lg divide-y divide-[#E2E8F0]">
         <div className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
@@ -560,21 +1015,51 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
               <Cloud className="w-4 h-4 text-[#15803D] shrink-0" />
               <h2 className="text-sm font-semibold">
                 {pick(
-                  'Backup Compactado em Nuvem (Google Drive)',
-                  'Compressed Cloud Backup (Google Drive)'
+                  'Backup em Nuvem no Google Drive (OAuth Nativo sem Firebase)',
+                  'Google Drive Cloud Backup (Native OAuth, Zero Firebase)'
                 )}
               </h2>
             </div>
             <p className="text-xs text-[#475569] max-w-2xl">
               {pick(
-                'Salve todos os seus projetos compactados em Gzip (.papyr.json.gz) na pasta "Papyr Backups" do seu Google Drive. O token OAuth permanece apenas em memória (nunca salvo em disco) e o escopo drive.file acessa somente arquivos criados por este app.',
-                'Back up all your projects as Gzip-compressed archives (.papyr.json.gz) inside your Google Drive "Papyr Backups" folder. The OAuth token stays strictly in memory and drive.file only touches app-created files.'
+                'Opcional: conecte-se diretamente pelo Google Identity Services para salvar arquivos .papyr.json.gz na pasta "Papyr Backups" do seu Google Drive. Sem SDK do Firebase, token estritamente em memória e escopo restrito drive.file.',
+                'Optional: connect directly via Google Identity Services to save .papyr.json.gz archives inside your Google Drive "Papyr Backups" folder. Zero Firebase SDK, strictly in-memory token, and restricted drive.file scope.'
               )}
             </p>
+            {!driveConfigured && (
+              <div className="pt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[#64748B]">
+                <span className="font-medium text-[#B45309]">
+                  {pick(
+                    'Opcional — VITE_GOOGLE_CLIENT_ID não configurado no .env',
+                    'Optional — VITE_GOOGLE_CLIENT_ID not configured in .env'
+                  )}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {pick(
+                    'Snapshots locais e Sincronização por Pasta funcionam sem esta etapa',
+                    'Local Snapshots and Local Folder Sync work without this step'
+                  )}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-            {!authState.hasDriveToken ? (
+            {!driveConfigured ? (
+              <button
+                type="button"
+                onClick={() => setShowDriveSetupGuide((v) => !v)}
+                className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
+              >
+                {showDriveSetupGuide ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-[#475569]" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-[#475569]" />
+                )}
+                {pick('Como ativar OAuth nativo', 'How to enable native OAuth')}
+              </button>
+            ) : !authState.hasDriveToken ? (
               <button
                 type="button"
                 disabled={isDriveBusy}
@@ -617,7 +1102,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                   type="button"
                   disabled={isDriveBusy}
                   onClick={() => void handleBackupNowToDrive()}
-                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#15803D] rounded-md hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-[#15803D] rounded-md hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   {isDriveBusy ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -630,7 +1115,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                   type="button"
                   disabled={isDriveBusy}
                   onClick={() => void handleRefreshDriveList()}
-                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isDriveBusy ? 'animate-spin' : ''}`} />
                   {pick('Atualizar', 'Refresh')}
@@ -638,7 +1123,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleSignOutDrive()}
-                  className="inline-flex items-center gap-1 h-9 px-3 text-xs font-medium text-[#64748B] hover:text-[#B91C1C] border border-[#E2E8F0] rounded-md whitespace-nowrap"
+                  className="inline-flex items-center gap-1 h-9 px-3 text-xs font-medium text-[#64748B] hover:text-[#B91C1C] border border-[#E2E8F0] rounded-md whitespace-nowrap shrink-0"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   {pick('Desconectar', 'Sign Out')}
@@ -648,7 +1133,47 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
           </div>
         </div>
 
-        {authState.hasDriveToken && (
+        {!driveConfigured && showDriveSetupGuide && (
+          <div className="p-5 bg-[#F8FAFC] text-xs text-[#334155] space-y-2.5">
+            <p className="font-semibold text-[#0F172A]">
+              {pick(
+                'Configuração do Google Drive sem Firebase (Google Identity Services):',
+                'Google Drive Setup without Firebase (Google Identity Services):'
+              )}
+            </p>
+            <ol className="list-decimal list-inside space-y-1.5 leading-relaxed">
+              <li>
+                {pick(
+                  'No Google Cloud Console, ative a API "Google Drive API" no seu projeto.',
+                  'In Google Cloud Console, enable the "Google Drive API" for your project.'
+                )}
+              </li>
+              <li>
+                {pick(
+                  'Em APIs e serviços → Credenciais, crie um "ID do cliente OAuth" do tipo Aplicativo da Web (não é necessário client_secret nem Firebase).',
+                  'Under APIs & Services → Credentials, create an "OAuth 2.0 Client ID" of type Web application (no client_secret or Firebase needed).'
+                )}
+              </li>
+              <li>
+                {pick(
+                  'Em "Origens JavaScript autorizadas", adicione o endereço local do Papyr (ex.: http://localhost:15547).',
+                  'Under "Authorized JavaScript origins", add your local Papyr origin (e.g., http://localhost:15547).'
+                )}
+              </li>
+              <li>
+                {pick(
+                  'Adicione a linha abaixo no arquivo .env na raiz do projeto e reinicie o servidor:',
+                  'Add the line below to your .env file in the project root and restart the server:'
+                )}
+              </li>
+            </ol>
+            <pre className="p-2.5 rounded bg-white border border-[#E2E8F0] font-mono text-[11px] text-[#0F172A] overflow-x-auto">
+              VITE_GOOGLE_CLIENT_ID=seu-client-id.apps.googleusercontent.com
+            </pre>
+          </div>
+        )}
+
+        {driveConfigured && authState.hasDriveToken && (
           <div className="p-5">
             {driveFiles.length === 0 ? (
               <p className="text-xs text-[#64748B]">
@@ -658,15 +1183,15 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                 )}
               </p>
             ) : (
-              <div className="border border-[#E2E8F0] rounded-md divide-y divide-[#E2E8F0]">
+              <div className="divide-y divide-[#E2E8F0]">
                 {driveFiles.map((file) => (
                   <div
                     key={file.id}
-                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                       <span className="font-mono font-medium text-[#0F172A]">{file.name}</span>
-                      <span className="ml-2 text-[11px] font-mono text-[#64748B]">
+                      <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
                         {new Date(file.modifiedTime).toLocaleString()} ·{' '}
                         {file.size ? formatBytes(Number(file.size)) : '—'}
                       </span>
@@ -676,7 +1201,7 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                         type="button"
                         disabled={isDriveBusy}
                         onClick={() => void handlePrepareDriveRestore(file)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded hover:bg-[#DBEAFE]"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded hover:bg-[#DBEAFE] whitespace-nowrap shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" />
                         {pick('Restaurar', 'Restore')}
@@ -706,11 +1231,13 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
             <h3 className="text-sm font-semibold text-[#0F172A]">
               {confirmAction.kind === 'restore_envelope'
                 ? pick('Confirmar restauração de projetos?', 'Confirm restoring projects?')
-                : confirmAction.kind === 'delete_drive'
-                ? pick('Excluir backup do Google Drive?', 'Delete Google Drive backup?')
-                : confirmAction.kind === 'delete_snapshot'
-                ? pick('Excluir snapshot local?', 'Delete local snapshot?')
-                : pick('Limpar cache local de buscas?', 'Clear local search cache?')}
+                : confirmAction.kind === 'delete_folder_file'
+                  ? pick('Excluir backup da pasta local?', 'Delete backup from local folder?')
+                  : confirmAction.kind === 'delete_drive'
+                    ? pick('Excluir backup do Google Drive?', 'Delete Google Drive backup?')
+                    : confirmAction.kind === 'delete_snapshot'
+                      ? pick('Excluir snapshot local?', 'Delete local snapshot?')
+                      : pick('Limpar cache local de buscas?', 'Clear local search cache?')}
             </h3>
 
             <div className="text-xs text-[#475569] leading-relaxed space-y-1.5">
@@ -722,13 +1249,21 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
                       `You are about to restore "${confirmAction.label}". This will replace your current projects in this browser.`
                     )}
                   </p>
-                  <p className="font-mono text-[11px] text-[#0F172A] bg-[#F8FAFC] p-2 rounded border border-[#E2E8F0]">
+                  <p className="font-mono tabular-nums text-[11px] text-[#0F172A] bg-[#F8FAFC] p-2 rounded border border-[#E2E8F0]">
                     {confirmAction.envelope.projects.length} {pick('projetos', 'projects')} ·{' '}
                     {confirmAction.envelope.projects.reduce((s, p) => s + p.articles.length, 0)}{' '}
                     {pick('artigos', 'articles')} ·{' '}
                     {new Date(confirmAction.envelope.exportedAt).toLocaleString()}
                   </p>
                 </>
+              )}
+              {confirmAction.kind === 'delete_folder_file' && (
+                <p>
+                  {pick(
+                    `O arquivo "${confirmAction.file.name}" será removido permanentemente da pasta local "${folderState.folderName || ''}".`,
+                    `The file "${confirmAction.file.name}" will be permanently removed from the local folder "${folderState.folderName || ''}".`
+                  )}
+                </p>
               )}
               {confirmAction.kind === 'delete_drive' && (
                 <p>
@@ -760,18 +1295,17 @@ export const CloudBackupPanel: React.FC<CloudBackupPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setConfirmAction(null)}
-                className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC]"
+                className="h-9 px-3.5 text-xs font-medium text-[#475569] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
               >
                 {pick('Cancelar', 'Cancel')}
               </button>
               <button
                 type="button"
                 onClick={() => void executeConfirmedAction()}
-                className={`h-9 px-4 text-xs font-medium text-white rounded-md ${
-                  confirmAction.kind === 'restore_envelope'
+                className={`h-9 px-4 text-xs font-medium text-white rounded-md whitespace-nowrap shrink-0 ${confirmAction.kind === 'restore_envelope'
                     ? 'bg-[#B45309] hover:bg-[#92400E]'
                     : 'bg-[#B91C1C] hover:bg-[#991B1B]'
-                }`}
+                  }`}
               >
                 {confirmAction.kind === 'restore_envelope'
                   ? pick('Confirmar Restauração', 'Confirm Restore')

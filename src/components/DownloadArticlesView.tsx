@@ -14,7 +14,7 @@ import {
   Search,
   Square,
 } from 'lucide-react';
-import type { ArticleRecord, GeminiModelId } from '../types';
+import type { AIModelId, ArticleRecord } from '../types';
 import { useI18n } from '../i18n/I18nContext';
 import { sanitizeExternalHref } from '../utils/sheetParser';
 import { isDirectPdfEndpointUrl, normalizeKnownOaPdfHref } from '../utils/oaUrlNormalizer';
@@ -35,7 +35,7 @@ interface DownloadArticlesViewProps {
   projectName: string;
   articles: ArticleRecord[];
   sourceLabel: string;
-  selectedModel: GeminiModelId;
+  selectedModel: AIModelId;
   allowModelFallback: boolean;
   isRawBatchRunning: boolean;
   rawBatchProgress: {
