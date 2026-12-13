@@ -183,8 +183,8 @@ function hydrateProjectDefaults(raw: Partial<ResearchProject>): ResearchProject 
         rawModel === 'gemini-3.5-flash-lite' ||
         rawModel === 'gemini-flash-latest' ||
         rawModel === 'gemini-flash-lite-latest'
-      ? rawModel
-      : 'gemini-4-hydrogen';
+        ? rawModel
+        : 'gemini-4-hydrogen';
 
   return {
     ...base,
@@ -208,10 +208,10 @@ function hydrateProjectDefaults(raw: Partial<ResearchProject>): ResearchProject 
         : base.coherenceCriteria,
     scoringWeights: raw.scoringWeights
       ? {
-          questionsWeight: Number(raw.scoringWeights.questionsWeight ?? 40),
-          coherenceWeight: Number(raw.scoringWeights.coherenceWeight ?? 40),
-          citationsWeight: Number(raw.scoringWeights.citationsWeight ?? 20),
-        }
+        questionsWeight: Number(raw.scoringWeights.questionsWeight ?? 40),
+        coherenceWeight: Number(raw.scoringWeights.coherenceWeight ?? 40),
+        citationsWeight: Number(raw.scoringWeights.citationsWeight ?? 20),
+      }
       : base.scoringWeights,
     customViews:
       Array.isArray(raw.customViews) && raw.customViews.length > 0
@@ -361,6 +361,35 @@ export async function saveActiveProjectId(projectId: string): Promise<void> {
   const db = await openDb();
   const tx = db.transaction(STORE_APP_META, 'readwrite');
   tx.objectStore(STORE_APP_META).put({ key: 'activeProjectId', value: projectId });
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function getAppMetaValue<T = unknown>(key: string): Promise<T | null> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_APP_META, 'readonly');
+  const rec = (await idbRequest(tx.objectStore(STORE_APP_META).get(key))) as
+    | { key: string; value: T }
+    | undefined;
+  return rec ? rec.value : null;
+}
+
+export async function setAppMetaValue(key: string, value: unknown): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_APP_META, 'readwrite');
+  tx.objectStore(STORE_APP_META).put({ key, value });
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+export async function deleteAppMetaValue(key: string): Promise<void> {
+  const db = await openDb();
+  const tx = db.transaction(STORE_APP_META, 'readwrite');
+  tx.objectStore(STORE_APP_META).delete(key);
   await new Promise<void>((resolve, reject) => {
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);

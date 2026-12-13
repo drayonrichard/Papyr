@@ -1,9 +1,8 @@
 import React from 'react';
-import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ResearchProject } from '../types';
 import type { FullBackupEnvelope } from '../utils/projectDb';
 import type { LocalProviderStatus } from '../utils/safeFetch';
-import { AiCredentialsPanel } from './AiCredentialsPanel';
 import { CloudBackupPanel } from './CloudBackupPanel';
 import { useI18n } from '../i18n/I18nContext';
 
@@ -13,7 +12,6 @@ interface BackupSettingsViewProps {
   providerStatus: LocalProviderStatus | null;
   localSessionActive: boolean;
   isRenewingSession: boolean;
-  onProviderStatusChange: (status: LocalProviderStatus) => void;
   onRenewLocalSession: () => Promise<void>;
   onRestoreAllProjects: (envelope: FullBackupEnvelope, sourceLabel: string) => Promise<void>;
 }
@@ -24,7 +22,6 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   providerStatus,
   localSessionActive,
   isRenewingSession,
-  onProviderStatusChange,
   onRenewLocalSession,
   onRestoreAllProjects,
 }) => {
@@ -38,37 +35,11 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
         </h1>
         <p className="mt-1 text-sm text-[#475569] max-w-2xl">
           {pick(
-            'Gerencie o provedor de IA e credenciais locais do servidor, crie snapshots compactados (.papyr.json.gz) e sincronize backups com o Google Drive.',
-            'Manage your local server AI provider and credentials, create Gzip-compressed snapshots (.papyr.json.gz), and sync backups to Google Drive.'
+            'Gerencie a persistência local no IndexedDB (sem tela de login), crie snapshots compactados (.papyr.json.gz), sincronize direto com uma pasta local (OneDrive / Drive Desktop) ou conecte opcionalmente ao Google Drive via OAuth nativo sem Firebase.',
+            'Manage local IndexedDB persistence (no login required), create compressed snapshots (.papyr.json.gz), sync directly to a local folder (OneDrive / Drive Desktop), or optionally connect Google Drive via native Firebase-free OAuth.'
           )}
         </p>
       </div>
-
-      {/* AI Provider & Server-Local Credentials */}
-      <section className="bg-white border border-[#E2E8F0] rounded-lg p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-2">
-          <div className="flex items-start gap-2.5">
-            <KeyRound className="w-4 h-4 text-[#1D4ED8] shrink-0 mt-0.5" />
-            <div>
-              <h2 className="text-sm font-semibold text-[#0F172A]">
-                {pick('Provedor de IA & Credenciais Locais', 'AI Provider & Local Credentials')}
-              </h2>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                {pick(
-                  'Configure e valide Gemini (AI Studio), Vertex AI, OpenAI, Anthropic Claude ou um servidor compatível local. As chaves ficam apenas no servidor local.',
-                  'Configure and validate Gemini (AI Studio), Vertex AI, OpenAI, Anthropic Claude, or a local compatible server. Keys remain strictly on the local server.'
-                )}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <AiCredentialsPanel
-          providerStatus={providerStatus}
-          onProviderStatusChange={onProviderStatusChange}
-          showAcademicKeys
-        />
-      </section>
 
       <CloudBackupPanel
         projects={projects}
@@ -92,17 +63,8 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           >
             {providerStatus
               ? providerStatus.configured
-                ? `${providerStatus.activeProviderLabel}${
-                    providerStatus.activeModel ? ` (${providerStatus.activeModel})` : ''
-                  } · ${
-                    providerStatus.authMode === 'local_file'
-                      ? pick('arquivo local', 'local file')
-                      : '.env'
-                  }`
-                : pick(
-                    `${providerStatus.activeProviderLabel}: credencial pendente`,
-                    `${providerStatus.activeProviderLabel}: credential pending`
-                  )
+                ? pick('Gemini configurado no servidor', 'Gemini configured on server')
+                : pick('Gemini sem chave configurada', 'Gemini key not configured')
               : pick('Verificando...', 'Checking...')}
           </span>
           <span aria-hidden="true">·</span>

@@ -4,7 +4,7 @@
 
 🌐 **Language / Idioma:** **[English](./README.md)** · **[Português (PT-BR)](./README.pt-BR.md)**
 
-**Repository:** [https://github.com/drayonrichard/Papyr](https://github.com/drayonrichard/Papyr)
+**Repository:** [https://github.com/drayonrichard/Papyr](https://github.com/drayonrichard/Papyr) · **Author:** Drayon R. M. D. Silva
 
 ---
 
@@ -56,7 +56,7 @@
 ## 3. Installation & Setup
 
 ### Prerequisites
-- **Node.js** `v20+` (or **Bun** `v1.1+`)
+- **Node.js** `v22.18+` (or `v24+` / `v26+`, which execute TypeScript natively without `esbuild`/`tsx`)
 - **npm** (included with Node.js)
 
 ### Step 1: Clone the repository and install dependencies
@@ -138,8 +138,11 @@ Open in your browser:
 
 ## 5. Storage, Backups & Security
 
-- **100% Local Persistence (IndexedDB):** All projects, original PDFs, `.MD` files, and validation results are stored locally in your browser's IndexedDB (`papyr_research_db_v1`).
-- **Compressed Snapshots & Backups (`.papyr.json.gz`):** Under **Backup & Settings**, export Gzip-compressed multi-project archives or create instant local snapshots.
+- **100% Local Persistence (No Login Required):** All projects, original PDFs, `.MD` files, and validation results are stored locally in your browser's IndexedDB (`papyr_research_db_v1`) with direct immediate access and zero Firebase dependency.
+- **3-Tier Backup Hub (Under Backup & Settings):**
+  1. **Local Gzip Snapshots & Manual Export (`.papyr.json.gz`):** Create instant compressed snapshots inside IndexedDB or download/restore full multi-project archives manually.
+  2. **Local Synced Folder (OneDrive / Google Drive Desktop — Zero Login):** In Chrome/Edge, link any local folder (e.g., an OneDrive or Google Drive Desktop synced directory) using the browser's File System Access API to write, list, and restore `.papyr.json.gz` backups directly on disk.
+  3. **Optional Google Drive Cloud Backup (Native Google Identity Services OAuth, Zero Firebase):** Set `VITE_GOOGLE_CLIENT_ID` in `.env` (OAuth 2.0 Web Client ID with `http://localhost:15547` in *Authorized JavaScript origins* and the *Google Drive API* enabled) to sync `.papyr.json.gz` archives to `"Papyr Backups"` using strictly in-memory OAuth tokens and the restricted `drive.file` scope.
 - **Automatic Browser Language Detection:** The UI automatically starts in **Portuguese (`PT`)** when the browser locale is `pt-BR` or `pt-PT`, and defaults to **English (`EN`)** for all other locales (with an in-app `PT / EN` toggle).
 - **Security by Default:**
   - All private API keys (`GEMINI_API_KEY`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`) are read strictly on the server via `.env` and never exposed to the browser.
