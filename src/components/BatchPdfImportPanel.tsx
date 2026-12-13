@@ -2,7 +2,7 @@ import React, { useRef, useState } from 'react';
 import { Upload, FileText, CheckCircle2, AlertCircle, RefreshCw, AlertTriangle } from 'lucide-react';
 import type {
   ArticleRecord,
-  GeminiModelId,
+  AIModelId,
   MarkdownSourceMode,
   PdfExtractionDiagnostics,
 } from '../types';
@@ -33,7 +33,7 @@ export interface ExtractedPdfUploadResult {
 
 interface BatchPdfImportPanelProps {
   existingArticles: ArticleRecord[];
-  selectedModel: GeminiModelId;
+  selectedModel: AIModelId;
   allowModelFallback: boolean;
   rawOnly?: boolean;
   onApplyBatchPdfResults: (items: ExtractedPdfUploadResult[]) =>

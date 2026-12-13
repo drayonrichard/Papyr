@@ -4,12 +4,15 @@ export const SESSION_ACTIVE_EVENT = 'papyr:session-active';
 const CLIENT_HEADER_NAME = 'X-Requested-With';
 const CLIENT_HEADER_VALUE = 'Papyr';
 
-export type AIProviderId = 'gemini' | 'vertex' | 'openai' | 'anthropic' | 'openai_compatible';
+import type { AIProviderId } from '../data/aiModelCatalog';
+export type { AIProviderId };
 
 export interface LocalProviderStatus {
   activeProvider: AIProviderId;
   activeProviderLabel: string;
   activeModel: string;
+  defaultModel: string;
+  aiEnabled: boolean;
   configured: boolean;
   missingFields: string[];
   authMode: 'server_env' | 'local_file' | 'unconfigured';
@@ -219,6 +222,22 @@ export async function initLocalSession(forceRenew = false): Promise<LocalSession
  * attaches the ephemeral in-memory local session token on /api/* calls, and
  * auto-renews once if the local server restarted.
  */
+function isAiMutationEndpoint(input: RequestInfo | URL, init?: RequestInit): boolean {
+  const method = (init?.method || 'GET').toUpperCase();
+  if (method !== 'POST') return false;
+  const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.pathname : input.url;
+  return (
+    urlStr.includes('/api/articles/validate-unified') ||
+    urlStr.includes('/api/articles/validate-questions') ||
+    urlStr.includes('/api/articles/analyze') ||
+    urlStr.includes('/api/articles/refine-pdf-pages-ai') ||
+    urlStr.includes('/api/articles/pdf-to-markdown-ai') ||
+    urlStr.includes('/api/articles/extract-sections') ||
+    urlStr.includes('/api/synthesis/') ||
+    urlStr.includes('/api/framework/')
+  );
+}
+
 export async function safeFetchJson<T = Record<string, unknown>>(
   input: RequestInfo | URL,
   init?: RequestInit
@@ -229,7 +248,9 @@ export async function safeFetchJson<T = Record<string, unknown>>(
   }
 
   const canRetryBody = !(init?.body instanceof ReadableStream);
-  const maxAttempts = canRetryBody ? RETRY_DELAYS_MS.length + 1 : 1;
+  // Avoid blind client retries on AI POST endpoints (server/gemini.ts already manages retries & fallback)
+  const allowTransientRetry = canRetryBody && !isAiMutationEndpoint(input, init);
+  const maxAttempts = allowTransientRetry ? RETRY_DELAYS_MS.length + 1 : 1;
   let renewedSessionOnce = false;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -396,6 +417,7 @@ export async function safeFetchJson<T = Record<string, unknown>>(
       clearLocalSessionToken();
       const renewed = await initLocalSession(true);
       if (renewed.ok) {
+        attempt -= 1;
         continue;
       }
     }

@@ -1,3 +1,4 @@
+import { getDefaultModel, normalizeStoredModelId } from '../data/aiModelCatalog';
 import {
   DEFAULT_SCORING_WEIGHTS,
   DEFAULT_VALIDATION_FIELDS,
@@ -122,7 +123,7 @@ export function createResearchProject(input: {
     createdAt: now,
     updatedAt: now,
     sourceLabel: 'Nenhuma fonte carregada',
-    selectedModel: 'gemini-4-hydrogen',
+    selectedModel: getDefaultModel('gemini'),
     allowModelFallback: true,
     batchConcurrency: 2,
     articles: [],
@@ -173,18 +174,9 @@ function hydrateProjectDefaults(raw: Partial<ResearchProject>): ResearchProject 
     templateKind,
   });
 
-  const rawModel = (raw as { selectedModel?: string }).selectedModel;
   const normalizedSelectedModel: ResearchProject['selectedModel'] =
-    rawModel === 'gemini-3.1-flash-lite'
-      ? 'gemini-3.5-flash-lite'
-      : rawModel === 'gemini-4-neon' ||
-        rawModel === 'gemini-4-hydrogen' ||
-        rawModel === 'gemini-4-argon' ||
-        rawModel === 'gemini-3.5-flash-lite' ||
-        rawModel === 'gemini-flash-latest' ||
-        rawModel === 'gemini-flash-lite-latest'
-        ? rawModel
-        : 'gemini-4-hydrogen';
+    normalizeStoredModelId((raw as { selectedModel?: unknown }).selectedModel) ||
+    getDefaultModel('gemini');
 
   return {
     ...base,

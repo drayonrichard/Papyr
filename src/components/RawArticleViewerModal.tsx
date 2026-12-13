@@ -15,7 +15,9 @@ import {
   CheckCircle2,
   FileDown,
   Loader2,
+  Pencil,
   RefreshCw,
+  Save,
 } from 'lucide-react';
 import type { ArticleRecord, RawArticleRecord } from '../types';
 import { getRawArticle } from '../utils/projectDb';
@@ -25,9 +27,17 @@ import { useI18n } from '../i18n/I18nContext';
 interface RawArticleViewerModalProps {
   projectId: string;
   article: ArticleRecord | null;
+  aiEnabled?: boolean;
   onClose: () => void;
-  onRefineVisualPagesWithAi?: (article: ArticleRecord) => Promise<RawArticleRecord | null>;
+  onRefineVisualPagesWithAi?: (
+    article: ArticleRecord,
+    pageNumbers?: number[]
+  ) => Promise<RawArticleRecord | null>;
   onRefineMarkdownWithAi?: (article: ArticleRecord) => Promise<RawArticleRecord | null>;
+  onSaveEditedMarkdown?: (
+    article: ArticleRecord,
+    nextMarkdown: string
+  ) => Promise<RawArticleRecord | null>;
 }
 
 function formatBytes(bytes?: number): string {
@@ -40,15 +50,20 @@ function formatBytes(bytes?: number): string {
 export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
   projectId,
   article,
+  aiEnabled = true,
   onClose,
   onRefineVisualPagesWithAi,
   onRefineMarkdownWithAi,
+  onSaveEditedMarkdown,
 }) => {
   const { pick } = useI18n();
   const [loading, setLoading] = useState(false);
   const [rawRecord, setRawRecord] = useState<RawArticleRecord | null>(null);
   const [activeTab, setActiveTab] = useState<'pdf' | 'markdown'>('pdf');
-  const [markdownViewMode, setMarkdownViewMode] = useState<'rendered' | 'source'>('rendered');
+  const [markdownViewMode, setMarkdownViewMode] = useState<'rendered' | 'source' | 'edit'>('rendered');
+  const [editDraft, setEditDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [selectedRefinePages, setSelectedRefinePages] = useState<number[]>([]);
   const [pdfObjectUrl, setPdfObjectUrl] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [copied, setCopied] = useState(false);
@@ -73,6 +88,10 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
         if (cancelled) return;
         setRawRecord(rec);
         setActiveTab(rec?.hasPdf && rec.pdfBlob ? 'pdf' : 'markdown');
+        setMarkdownViewMode('rendered');
+        setEditDraft(rec?.rawMarkdown || rec?.rawText || '');
+        const flagged = (rec?.diagnostics?.visualPagesDetected || []).map((v) => v.pageNumber);
+        setSelectedRefinePages(flagged);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -184,14 +203,22 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
     window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const handleTriggerVisualPagesRefine = async () => {
+  const handleTriggerVisualPagesRefine = async (explicitPages?: number[]) => {
     if (!onRefineVisualPagesWithAi || !article || refining) return;
+    const pagesToRefine =
+      explicitPages && explicitPages.length > 0
+        ? explicitPages
+        : selectedRefinePages.length > 0
+        ? selectedRefinePages
+        : visualSignals.map((v) => v.pageNumber);
+    if (pagesToRefine.length === 0) return;
     setRefineError(null);
     setRefiningMode('visual_pages');
     try {
-      const updated = await onRefineVisualPagesWithAi(article);
+      const updated = await onRefineVisualPagesWithAi(article, pagesToRefine);
       if (updated) {
         setRawRecord(updated);
+        setEditDraft(updated.rawMarkdown || updated.rawText || '');
         setActiveTab('markdown');
         setMarkdownViewMode('rendered');
       }
@@ -200,13 +227,42 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
         err instanceof Error
           ? err.message
           : pick(
-              'Falha ao refinar páginas visuais com IA.',
-              'Failed to refine visual pages with AI.'
+              'Falha ao refinar páginas selecionadas com IA.',
+              'Failed to refine selected pages with AI.'
             )
       );
     } finally {
       setRefiningMode('none');
     }
+  };
+
+  const handleSaveManualEdit = async () => {
+    if (!onSaveEditedMarkdown || !article || savingEdit) return;
+    setSavingEdit(true);
+    setRefineError(null);
+    try {
+      const updated = await onSaveEditedMarkdown(article, editDraft);
+      if (updated) {
+        setRawRecord(updated);
+        setMarkdownViewMode('rendered');
+      }
+    } catch (err) {
+      setRefineError(
+        err instanceof Error
+          ? err.message
+          : pick('Falha ao salvar edição manual do Markdown.', 'Failed to save manual Markdown edit.')
+      );
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const toggleRefinePage = (pageNum: number) => {
+    setSelectedRefinePages((prev) =>
+      prev.includes(pageNum)
+        ? prev.filter((p) => p !== pageNum)
+        : [...prev, pageNum].sort((a, b) => a - b)
+    );
   };
 
   const handleTriggerFullPdfRefine = async () => {
@@ -235,7 +291,9 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
   };
 
   const sourceOriginLabel =
-    markdownSource === 'hybrid_ai'
+    markdownSource === 'local_docling'
+      ? pick('IBM Docling Local (0 tokens)', 'IBM Docling Local (0 tokens)')
+      : markdownSource === 'hybrid_ai'
       ? pick(
           `Híbrido · ${aiRefinedPages.length}/${diag?.pageCount || '?'} págs via IA`,
           `Hybrid · ${aiRefinedPages.length}/${diag?.pageCount || '?'} AI pages`
@@ -432,8 +490,13 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
             {onRefineVisualPagesWithAi && rawRecord?.hasPdf && rawRecord.pdfBlob && (
               <button
                 type="button"
-                disabled={refining}
-                onClick={handleTriggerVisualPagesRefine}
+                disabled={refining || !aiEnabled}
+                onClick={() => void handleTriggerVisualPagesRefine()}
+                title={
+                  !aiEnabled
+                    ? pick('Configure um provedor de IA nas Configurações para usar o refinamento opcional.', 'Configure an AI provider in Settings to use optional refinement.')
+                    : undefined
+                }
                 className="inline-flex items-center gap-1.5 h-7 px-3 text-xs font-medium text-[#92400E] bg-white border border-[#F59E0B]/60 rounded-md hover:bg-[#FEF3C7] disabled:opacity-50 whitespace-nowrap shrink-0"
               >
                 {refiningMode === 'visual_pages' ? (
@@ -549,18 +612,45 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {onSaveEditedMarkdown && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (markdownViewMode === 'edit') {
+                          setMarkdownViewMode('rendered');
+                        } else {
+                          setEditDraft(markdownContent);
+                          setMarkdownViewMode('edit');
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        markdownViewMode === 'edit'
+                          ? 'bg-[#0F172A] text-white border-[#0F172A]'
+                          : 'bg-white text-[#334155] border-[#CBD5E1] hover:bg-[#F8FAFC]'
+                      }`}
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      {markdownViewMode === 'edit'
+                        ? pick('Ver Preview', 'Preview')
+                        : pick('Editar .MD (Local)', 'Edit .MD (Local)')}
+                    </button>
+                  )}
+
                   {onRefineVisualPagesWithAi &&
                     rawRecord?.hasPdf &&
-                    rawRecord.pdfBlob &&
-                    visualSignals.length > 0 && (
+                    rawRecord.pdfBlob && (
                       <button
                         type="button"
-                        disabled={refining}
-                        onClick={handleTriggerVisualPagesRefine}
-                        title={pick(
-                          `Envia somente as ${visualSignals.length} página(s) com figuras/tabelas/fórmulas (${visualSignals.map((v) => v.pageNumber).join(', ')}) ao modelo da barra superior`,
-                          `Sends ONLY the ${visualSignals.length} page(s) with figures/tables/formulas (${visualSignals.map((v) => v.pageNumber).join(', ')}) to the top-bar model`
-                        )}
+                        disabled={refining || !aiEnabled || selectedRefinePages.length === 0}
+                        onClick={() => void handleTriggerVisualPagesRefine(selectedRefinePages)}
+                        title={
+                          !aiEnabled
+                            ? pick('Ative um provedor de IA nas Configurações para usar o refinamento opcional.', 'Enable an AI provider in Settings to use optional refinement.')
+                            : pick(
+                                `Envia somente as páginas selecionadas (${selectedRefinePages.join(', ') || 'nenhuma'}) + rascunho local para a IA`,
+                                `Sends ONLY the selected pages (${selectedRefinePages.join(', ') || 'none'}) + local draft to AI`
+                              )
+                        }
                         className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
                       >
                         {refiningMode === 'visual_pages' ? (
@@ -572,8 +662,8 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                           <>
                             <RefreshCw className="w-3.5 h-3.5" />
                             {pick(
-                              `Refinar ${visualSignals.length} Págs Visuais (IA)`,
-                              `Refine ${visualSignals.length} Visual Pp (AI)`
+                              `Refinar ${selectedRefinePages.length} Pág(s) (IA)`,
+                              `Refine ${selectedRefinePages.length} Page(s) (AI)`
                             )}
                           </>
                         )}
@@ -583,7 +673,7 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                   {onRefineMarkdownWithAi && rawRecord?.hasPdf && rawRecord.pdfBlob && (
                     <button
                       type="button"
-                      disabled={refining}
+                      disabled={refining || !aiEnabled}
                       onClick={handleTriggerFullPdfRefine}
                       title={pick(
                         'Opcional: envia o PDF inteiro ao modelo selecionado para transcrição integral',
@@ -636,8 +726,84 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                 </div>
               </div>
 
+              {/* Optional per-page selector strip for targeted AI refinement */}
+              {rawRecord?.hasPdf && rawRecord.pdfBlob && (diag?.pageCount || 0) > 0 && (
+                <div className="px-5 py-2 border-b border-[#F1F5F9] bg-[#F8FAFC] flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
+                  <span className="font-medium text-[#475569] mr-1">
+                    {pick('Páginas para refino opcional:', 'Pages for optional refine:')}
+                  </span>
+                  {Array.from({ length: Math.min(diag?.pageCount || 0, 40) }, (_, i) => i + 1).map(
+                    (p) => {
+                      const isFlagged = visualSignals.some((s) => s.pageNumber === p);
+                      const isSelected = selectedRefinePages.includes(p);
+                      const isRefined = aiRefinedPages.includes(p);
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          onClick={() => toggleRefinePage(p)}
+                          title={
+                            isFlagged
+                              ? pick('Fórmula/tabela/figura detectada nesta página', 'Formula/table/figure detected on this page')
+                              : pick('Clique para incluir/remover esta página no refino opcional', 'Click to toggle this page for optional refinement')
+                          }
+                          className={`px-2 py-0.5 rounded border font-mono transition-colors ${
+                            isSelected
+                              ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                              : isRefined
+                              ? 'bg-[#F0FDF4] text-[#15803D] border-[#BBF7D0]'
+                              : isFlagged
+                              ? 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A]'
+                              : 'bg-white text-[#64748B] border-[#E2E8F0] hover:border-[#CBD5E1]'
+                          }`}
+                        >
+                          {p}
+                          {isFlagged ? '★' : ''}
+                        </button>
+                      );
+                    }
+                  )}
+                  {(diag?.invalidFormulaCount || 0) > 0 && (
+                    <span className="ml-auto text-[11px] font-medium text-[#B45309]">
+                      {pick(
+                        `${diag?.invalidFormulaCount} fórmula(s) com alerta KaTeX`,
+                        `${diag?.invalidFormulaCount} formula(s) with KaTeX warning`
+                      )}
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Markdown Content Area */}
-              {markdownViewMode === 'rendered' ? (
+              {markdownViewMode === 'edit' ? (
+                <div className="flex-1 min-h-0 flex flex-col p-4 gap-3 bg-[#F8FAFC]">
+                  <div className="flex items-center justify-between gap-2 text-xs text-[#475569]">
+                    <span>
+                      {pick(
+                        'Edite o Markdown diretamente (0 tokens). Use $...$ para fórmulas inline e $$ em linhas próprias para equações em bloco.',
+                        'Edit Markdown directly (0 tokens). Use $...$ for inline math and $$ on own lines for block equations.'
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={savingEdit}
+                      onClick={() => void handleSaveManualEdit()}
+                      className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-semibold text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] disabled:opacity-50"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      {savingEdit
+                        ? pick('Salvando...', 'Saving...')
+                        : pick('Salvar .MD Local', 'Save Local .MD')}
+                    </button>
+                  </div>
+                  <textarea
+                    value={editDraft}
+                    onChange={(e) => setEditDraft(e.target.value)}
+                    spellCheck={false}
+                    className="flex-1 w-full p-4 font-mono text-xs leading-relaxed text-[#0F172A] bg-white border border-[#CBD5E1] rounded-md resize-none focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+              ) : markdownViewMode === 'rendered' ? (
                 <div className="flex-1 overflow-y-auto px-6 py-6 bg-white">
                   <article className="max-w-4xl mx-auto text-sm leading-relaxed text-[#1E293B] space-y-4">
                     <ReactMarkdown
