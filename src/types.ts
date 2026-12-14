@@ -58,6 +58,8 @@ export interface PdfExtractionDiagnostics {
   formulaCount?: number;
   invalidFormulaCount?: number;
   localEngine?: 'node_native' | 'docling';
+  /** Tables the native engine rebuilt from text positions (gridless tables @pdf2md/core left as plain lines). */
+  nativeTablesRebuilt?: number;
   visualPagesDetected?: PdfVisualPageSignal[];
   aiRefinedPages?: number[];
   removedSpuriousLinksCount?: number;

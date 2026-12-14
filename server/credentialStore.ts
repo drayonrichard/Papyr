@@ -203,6 +203,31 @@ function ensurePrivateDir(dir: string): void {
 }
 
 /**
+ * Folders synced by OneDrive/antivirus can briefly lock the destination and make `rename` fail with
+ * EPERM/EBUSY/EACCES. Retry a few times, then fall back to an in-place write (still mode 0600).
+ */
+function renameWithRetry(tmpPath: string, filePath: string, payload: CredentialFileShape): void {
+  const transient = new Set(['EPERM', 'EBUSY', 'EACCES']);
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (err) {
+      lastError = err;
+      if (!transient.has((err as NodeJS.ErrnoException).code || '')) throw err;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40 * (attempt + 1));
+    }
+  }
+  try {
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), { mode: 0o600 });
+    fs.unlinkSync(tmpPath);
+  } catch {
+    throw lastError;
+  }
+}
+
+/**
  * Applies a partial update. `null` or empty string removes the stored value.
  * Writes atomically (temp file + rename) with mode 0600.
  */
@@ -235,7 +260,7 @@ export function updateStoredCredentials(updates: Record<string, unknown>): void 
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { mode: 0o600 });
   try {
-    fs.renameSync(tmpPath, filePath);
+    renameWithRetry(tmpPath, filePath, payload);
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);
