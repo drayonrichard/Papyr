@@ -1,6 +1,6 @@
 /**
  * Automated security & multi-provider credential verification suite for Papyr.
- * Run with: npx tsx scripts/testSecurityAndCredentials.ts (or bun run test:security)
+ * Run with: npm run test:security
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -28,7 +28,11 @@ import {
   testProviderConnection,
 } from '../server/llmProviders.ts';
 import { getAIProviderStatus } from '../server/aiProvider.ts';
-import { normalizeRequestedModel, validateRefinedPageMarkdown } from '../server/gemini.ts';
+import {
+  convertSinglePdfPageToMarkdownWithGemini,
+  normalizeRequestedModel,
+  validateRefinedPageMarkdown,
+} from '../server/gemini.ts';
 import { runAbortableBatch } from '../src/utils/batchRunner.ts';
 import {
   ALL_GEMINI_CATALOG_IDS,
@@ -501,6 +505,55 @@ async function main(): Promise<void> {
           ),
         (err: unknown) => err instanceof Error && err.name === 'AbortError'
       );
+    });
+
+    await test('cancelling an in-flight Gemini SDK call returns in well under a second (does not wait for the response)', async () => {
+      const HOLD_MS = 4_000;
+      const hanging = http.createServer((_req, res) => {
+        setTimeout(() => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 500, message: 'slow upstream', status: 'INTERNAL' } }));
+        }, HOLD_MS).unref();
+      });
+      await new Promise<void>((resolve) => hanging.listen(0, '127.0.0.1', resolve));
+      const addr = hanging.address();
+      assert(addr && typeof addr === 'object');
+      const previous = {
+        provider: process.env.AI_PROVIDER,
+        key: process.env.GEMINI_API_KEY,
+        base: process.env.GOOGLE_GEMINI_BASE_URL,
+      };
+      process.env.AI_PROVIDER = 'gemini';
+      process.env.GEMINI_API_KEY = 'chave-falsa-de-teste';
+      process.env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${addr.port}`;
+      __resetCredentialCacheForTests();
+      try {
+        const controller = new AbortController();
+        const startedAt = Date.now();
+        setTimeout(() => controller.abort(), 250).unref();
+        await assert.rejects(
+          () =>
+            convertSinglePdfPageToMarkdownWithGemini('QUJD', 1, [], {
+              allowFallback: false,
+              signal: controller.signal,
+            }),
+          (err: unknown) => err instanceof Error && err.name === 'AbortError'
+        );
+        const elapsed = Date.now() - startedAt;
+        assert.ok(elapsed < 1_500, `cancelamento levou ${elapsed} ms (esperado < 1500 ms)`);
+      } finally {
+        for (const [name, value] of [
+          ['AI_PROVIDER', previous.provider],
+          ['GEMINI_API_KEY', previous.key],
+          ['GOOGLE_GEMINI_BASE_URL', previous.base],
+        ] as const) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        __resetCredentialCacheForTests();
+        hanging.closeAllConnections?.();
+        await new Promise<void>((resolve) => hanging.close(() => resolve()));
+      }
     });
 
     await test('runAbortableBatch stops immediately on abort without starting remaining items', async () => {

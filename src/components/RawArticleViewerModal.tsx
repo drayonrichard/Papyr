@@ -1,11 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
-import 'katex/dist/katex.min.css';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlignJustify,
+  ChevronDown,
+  ListTree,
+  MoreHorizontal,
   X,
+  ZoomIn,
+  ZoomOut,
   FileText,
   Download,
   Copy,
@@ -23,6 +24,29 @@ import type { ArticleRecord, RawArticleRecord } from '../types';
 import { getRawArticle } from '../utils/projectDb';
 import { sanitizeFilenameSlug, triggerBlobDownload } from '../utils/zipBuilder';
 import { useI18n } from '../i18n/I18nContext';
+import { MarkdownReader } from './MarkdownReader';
+import {
+  DEFAULT_READER_PREFS,
+  extractOutline,
+  isNoiseHeading,
+  READER_PREFS_STORAGE_KEY,
+  READER_ZOOM_MAX,
+  READER_ZOOM_MIN,
+  READER_ZOOM_STEP,
+  sanitizeReaderPrefs,
+  type OutlineEntry,
+  type ReaderPrefs,
+  type ReaderWidth,
+} from '../utils/readerOutline';
+
+function loadReaderPrefs(): ReaderPrefs {
+  try {
+    const raw = window.localStorage.getItem(READER_PREFS_STORAGE_KEY);
+    return raw ? sanitizeReaderPrefs(JSON.parse(raw)) : DEFAULT_READER_PREFS;
+  } catch {
+    return DEFAULT_READER_PREFS;
+  }
+}
 
 interface RawArticleViewerModalProps {
   projectId: string;
@@ -69,6 +93,32 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
   const [copied, setCopied] = useState(false);
   const [refiningMode, setRefiningMode] = useState<'none' | 'visual_pages' | 'full_pdf'>('none');
   const [refineError, setRefineError] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<ReaderPrefs>(() => loadReaderPrefs());
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [readerOutline, setReaderOutline] = useState<OutlineEntry[]>([]);
+  const [jumpTo, setJumpTo] = useState<{ id: string; nonce: number } | null>(null);
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+  const [isNarrow, setIsNarrow] = useState(() => typeof window !== 'undefined' && window.innerWidth < 1024);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(READER_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // private mode or storage disabled: preferences just are not remembered
+    }
+  }, [prefs]);
+
+  useEffect(() => {
+    const onResize = () => setIsNarrow(window.innerWidth < 1024);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const updatePrefs = useCallback((patch: Partial<ReaderPrefs>) => {
+    setPrefs((prev) => sanitizeReaderPrefs({ ...prev, ...patch }));
+  }, []);
 
   useEffect(() => {
     if (!article) {
@@ -126,6 +176,10 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
   }, [article, onClose]);
 
   const markdownContent = rawRecord?.rawMarkdown || rawRecord?.rawText || '';
+  const outline = useMemo(
+    () => extractOutline(rawRecord?.rawMarkdown || rawRecord?.rawText || '').filter((o) => !isNoiseHeading(o.text)),
+    [rawRecord]
+  );
   const markdownLength = rawRecord?.rawMarkdownLength || rawRecord?.rawTextLength || markdownContent.length;
   const markdownSource =
     rawRecord?.markdownSource || article?.markdownSource || (markdownContent ? 'legacy_text' : undefined);
@@ -306,7 +360,7 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-[#0F172A]/45 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-[#0F172A]/45 flex items-center justify-center p-0 sm:p-2"
       role="dialog"
       aria-modal="true"
       aria-label={pick('Visualizador do Documento (PDF e Markdown)', 'Document Viewer (PDF & Markdown)')}
@@ -314,14 +368,15 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white border border-[#E2E8F0] rounded-lg w-full max-w-6xl h-[88vh] flex flex-col overflow-hidden">
-        {/* Header: Title + Baixar PDF + Close */}
-        <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-start justify-between gap-4 shrink-0">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#64748B] font-mono tabular-nums">
+      <div className="bg-white border border-[#E2E8F0] sm:rounded-lg w-full max-w-[1800px] h-[100dvh] sm:h-[calc(100dvh-1rem)] flex flex-col overflow-hidden">
+        {/* Header: Title + Baixar PDF + Close (single compact row) */}
+        <div className="px-4 py-2 border-b border-[#E2E8F0] flex items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-sm sm:text-[15px] font-semibold text-[#0F172A] truncate" title={article.title}>
+              {article.title}
+            </h2>
+            <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-[#64748B] font-mono tabular-nums">
               <span>{article.id}</span>
-              <span aria-hidden="true">·</span>
-              <span>{pick('Documento Arquivado Localmente', 'Locally Archived Document')}</span>
               {rawRecord?.pdfSizeBytes ? (
                 <>
                   <span aria-hidden="true">·</span>
@@ -335,9 +390,6 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                 </>
               ) : null}
             </div>
-            <h2 className="mt-1 text-base font-semibold text-[#0F172A] truncate">
-              {article.title}
-            </h2>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -348,7 +400,7 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                 className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] transition-colors whitespace-nowrap shrink-0"
               >
                 <Download className="w-3.5 h-3.5" />
-                {pick('Baixar PDF', 'Download PDF')}
+                <span className="hidden sm:inline">{pick('Baixar PDF', 'Download PDF')}</span>
               </button>
             )}
             <button
@@ -362,8 +414,8 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
           </div>
         </div>
 
-        {/* Mode Tabs & Diagnostics Strip */}
-        <div className="px-5 py-3 border-b border-[#E2E8F0] bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-3 shrink-0">
+        {/* Mode Tabs + reading controls (one row); metrics are collapsed behind "Detalhes" */}
+        <div className="px-4 py-1.5 border-b border-[#E2E8F0] bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="inline-flex items-center gap-1 p-0.5 rounded-md bg-[#E2E8F0]/80">
             <button
               type="button"
@@ -391,84 +443,181 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
             </button>
           </div>
 
-          {diag && (
-            <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-[#475569]">
-              <span>
-                {diag.extractedPages}/{diag.pageCount} {pick('pág', 'pages')}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{markdownLength.toLocaleString('en-US')} chars</span>
-              {typeof diag.headingCount === 'number' && diag.headingCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {diag.headingCount} {pick('títulos', 'headings')}
-                  </span>
-                </>
-              )}
-              {typeof diag.tableRowCount === 'number' && diag.tableRowCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {diag.tableRowCount} {pick('linhas tab.', 'table rows')}
-                  </span>
-                </>
-              )}
-              {typeof diag.formulaCount === 'number' && diag.formulaCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {diag.formulaCount} {pick('fórmulas', 'formulas')}
-                  </span>
-                </>
-              )}
-              {aiRefinedPages.length > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-[#1D4ED8]">
-                    {pick('IA págs.', 'AI pp.')} {aiRefinedPages.join(', ')}
-                  </span>
-                </>
-              )}
-              {typeof diag.removedSpuriousLinksCount === 'number' &&
-                diag.removedSpuriousLinksCount > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {diag.removedSpuriousLinksCount}{' '}
-                      {pick('links limpos', 'links cleaned')}
-                    </span>
-                  </>
-                )}
-              <span aria-hidden="true">·</span>
-              <span>
-                {pick('cobertura', 'coverage')}: {diag.charCoveragePct}%
-              </span>
-              <span aria-hidden="true">·</span>
-              {diag.integrityStatus === 'ok' ? (
-                <span className="inline-flex items-center gap-1 text-[#15803D] font-medium">
+          <div className="flex flex-wrap items-center gap-1.5">
+              {diag?.integrityStatus === 'ok' ? (
+                <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-[#15803D] font-medium">
                   <CheckCircle2 className="w-3.5 h-3.5" />
                   {pick('Íntegro', 'Intact')}
                 </span>
-              ) : diag.integrityStatus === 'corrupted_encoding' ? (
-                <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
+              ) : diag ? (
+                <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-[#B45309] font-medium">
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  {diag.corruptedGlyphPct}% {pick('glifos quebrados', 'broken glyphs')}
+                  {diag.integrityStatus === 'corrupted_encoding'
+                    ? `${diag.corruptedGlyphPct}% ${pick('glifos quebrados', 'broken glyphs')}`
+                    : diag.integrityStatus === 'scanned_or_empty'
+                    ? pick('PDF escaneado', 'Scanned PDF')
+                    : pick('Cobertura parcial', 'Partial coverage')}
                 </span>
-              ) : diag.integrityStatus === 'scanned_or_empty' ? (
-                <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  {pick('PDF escaneado', 'Scanned PDF')}
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-1 text-[#B91C1C] font-medium">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  {pick('Cobertura parcial', 'Partial coverage')}
-                </span>
-              )}
-            </div>
-          )}
+              ) : null}
+            {activeTab === 'markdown' && markdownViewMode === 'rendered' && (
+              <>
+                {outline.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => (isNarrow ? setOutlineOpen((v) => !v) : updatePrefs({ showOutline: !prefs.showOutline }))}
+                    aria-pressed={isNarrow ? outlineOpen : prefs.showOutline}
+                    title={pick('Mostrar/ocultar índice', 'Show/hide outline')}
+                    className={`inline-flex items-center gap-1.5 h-7 px-2 text-xs font-medium rounded-md border transition-colors ${
+                      (isNarrow ? outlineOpen : prefs.showOutline)
+                        ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]'
+                        : 'bg-white text-[#475569] border-[#CBD5E1] hover:bg-[#F8FAFC]'
+                    }`}
+                  >
+                    <ListTree className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{pick('Índice', 'Outline')}</span>
+                  </button>
+                )}
+
+                <div className="inline-flex items-center rounded-md border border-[#CBD5E1] bg-white overflow-hidden" role="group" aria-label={pick('Tamanho do texto', 'Text size')}>
+                  <button
+                    type="button"
+                    onClick={() => updatePrefs({ zoom: prefs.zoom - READER_ZOOM_STEP })}
+                    disabled={prefs.zoom <= READER_ZOOM_MIN}
+                    aria-label={pick('Diminuir texto', 'Decrease text size')}
+                    className="h-7 w-7 inline-flex items-center justify-center text-[#475569] hover:bg-[#F1F5F9] disabled:opacity-40"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updatePrefs({ zoom: DEFAULT_READER_PREFS.zoom })}
+                    title={pick('Restaurar tamanho', 'Reset size')}
+                    className="h-7 min-w-[3rem] px-1 text-[11px] font-mono tabular-nums text-[#334155] hover:bg-[#F1F5F9]"
+                  >
+                    {prefs.zoom}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updatePrefs({ zoom: prefs.zoom + READER_ZOOM_STEP })}
+                    disabled={prefs.zoom >= READER_ZOOM_MAX}
+                    aria-label={pick('Aumentar texto', 'Increase text size')}
+                    className="h-7 w-7 inline-flex items-center justify-center text-[#475569] hover:bg-[#F1F5F9] disabled:opacity-40"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-1 text-[11px] text-[#475569]">
+                  <AlignJustify className="w-3.5 h-3.5" />
+                  <span className="sr-only">{pick('Largura do texto', 'Text width')}</span>
+                  <select
+                    value={prefs.width}
+                    onChange={(e) => updatePrefs({ width: e.target.value as ReaderWidth })}
+                    className="h-7 rounded-md border border-[#CBD5E1] bg-white px-1.5 text-xs text-[#334155] focus:outline-none focus:border-[#1D4ED8]"
+                  >
+                    <option value="narrow">{pick('Estreita', 'Narrow')}</option>
+                    <option value="normal">{pick('Normal', 'Normal')}</option>
+                    <option value="wide">{pick('Larga', 'Wide')}</option>
+                    <option value="full">{pick('Tela cheia', 'Full width')}</option>
+                  </select>
+                </label>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setDetailsOpen((v) => !v)}
+              aria-expanded={detailsOpen}
+              className="inline-flex items-center gap-1 h-7 px-2 text-xs font-medium rounded-md border border-[#CBD5E1] bg-white text-[#475569] hover:bg-[#F8FAFC]"
+            >
+              {pick('Detalhes', 'Details')}
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${detailsOpen ? 'rotate-180' : ''}`} />
+            </button>
+          </div>
         </div>
+
+        {detailsOpen && diag && (
+          <div className="px-4 py-2 border-b border-[#E2E8F0] bg-white shrink-0">
+            {diag && (
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums text-[#475569]">
+                <span>
+                  {diag.extractedPages}/{diag.pageCount} {pick('pág', 'pages')}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{markdownLength.toLocaleString('en-US')} chars</span>
+                {typeof diag.headingCount === 'number' && diag.headingCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {diag.headingCount} {pick('títulos', 'headings')}
+                    </span>
+                  </>
+                )}
+                {typeof diag.tableRowCount === 'number' && diag.tableRowCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {diag.tableRowCount} {pick('linhas tab.', 'table rows')}
+                    </span>
+                  </>
+                )}
+                {typeof diag.formulaCount === 'number' && diag.formulaCount > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {diag.formulaCount} {pick('fórmulas', 'formulas')}
+                    </span>
+                  </>
+                )}
+                {aiRefinedPages.length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#1D4ED8]">
+                      {pick('IA págs.', 'AI pp.')} {aiRefinedPages.join(', ')}
+                    </span>
+                  </>
+                )}
+                {typeof diag.removedSpuriousLinksCount === 'number' &&
+                  diag.removedSpuriousLinksCount > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {diag.removedSpuriousLinksCount}{' '}
+                        {pick('links limpos', 'links cleaned')}
+                      </span>
+                    </>
+                  )}
+                <span aria-hidden="true">·</span>
+                <span>
+                  {pick('cobertura', 'coverage')}: {diag.charCoveragePct}%
+                </span>
+                <span aria-hidden="true">·</span>
+                {diag.integrityStatus === 'ok' ? (
+                  <span className="inline-flex items-center gap-1 text-[#15803D] font-medium">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {pick('Íntegro', 'Intact')}
+                  </span>
+                ) : diag.integrityStatus === 'corrupted_encoding' ? (
+                  <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {diag.corruptedGlyphPct}% {pick('glifos quebrados', 'broken glyphs')}
+                  </span>
+                ) : diag.integrityStatus === 'scanned_or_empty' ? (
+                  <span className="inline-flex items-center gap-1 text-[#B45309] font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {pick('PDF escaneado', 'Scanned PDF')}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[#B91C1C] font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    {pick('Cobertura parcial', 'Partial coverage')}
+                  </span>
+                )}
+              </div>
+            )}
+  
+          </div>
+        )}
 
         {/* Visual / Corrupted Pages Selective AI Banner */}
         {(needsAiRecovery || hasUnrefinedVisualPages) && (
@@ -555,14 +704,16 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
             </div>
           ) : activeTab === 'pdf' && pdfObjectUrl ? (
             <iframe
-              src={pdfObjectUrl}
+              // FitH fills the width of the window and hides the thumbnail pane, which is what makes a PDF readable
+              // on a laptop screen. Chrome and Edge honor these open parameters; other viewers simply ignore them.
+              src={`${pdfObjectUrl}#view=FitH&navpanes=0&pagemode=none`}
               title={article.title}
-              className="w-full h-full border-0 bg-[#F1F5F9]"
+              className="flex-1 w-full min-h-0 border-0 bg-[#F1F5F9]"
             />
           ) : (
             <div className="flex-1 min-h-0 flex flex-col">
               {/* Markdown Tab Toolbar: Rendered/Source toggle + Search + Optional AI Refine + Copy + Download .MD */}
-              <div className="px-5 py-2.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2.5 bg-white shrink-0">
+              <div className="px-4 py-1.5 border-b border-[#E2E8F0] flex flex-wrap items-center justify-between gap-2 bg-white shrink-0">
                 <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[240px]">
                   <div className="inline-flex items-center gap-0.5 p-0.5 rounded-md bg-[#F1F5F9] border border-[#E2E8F0] shrink-0">
                     <button
@@ -636,62 +787,84 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                     </button>
                   )}
 
-                  {onRefineVisualPagesWithAi &&
-                    rawRecord?.hasPdf &&
-                    rawRecord.pdfBlob && (
-                      <button
-                        type="button"
-                        disabled={refining || !aiEnabled || selectedRefinePages.length === 0}
-                        onClick={() => void handleTriggerVisualPagesRefine(selectedRefinePages)}
-                        title={
-                          !aiEnabled
-                            ? pick('Ative um provedor de IA nas Configurações para usar o refinamento opcional.', 'Enable an AI provider in Settings to use optional refinement.')
-                            : pick(
-                                `Envia somente as páginas selecionadas (${selectedRefinePages.join(', ') || 'nenhuma'}) + rascunho local para a IA`,
-                                `Sends ONLY the selected pages (${selectedRefinePages.join(', ') || 'none'}) + local draft to AI`
-                              )
-                        }
-                        className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                      >
-                        {refiningMode === 'visual_pages' ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            {pick('Refinando págs...', 'Refining pp...')}
-                          </>
-                        ) : (
-                          <>
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            {pick(
-                              `Refinar ${selectedRefinePages.length} Pág(s) (IA)`,
-                              `Refine ${selectedRefinePages.length} Page(s) (AI)`
+                  {toolsOpen && (
+                    <>
+                      {onRefineVisualPagesWithAi &&
+                        rawRecord?.hasPdf &&
+                        rawRecord.pdfBlob && (
+                          <button
+                            type="button"
+                            disabled={refining || !aiEnabled || selectedRefinePages.length === 0}
+                            onClick={() => void handleTriggerVisualPagesRefine(selectedRefinePages)}
+                            title={
+                              !aiEnabled
+                                ? pick('Ative um provedor de IA nas Configurações para usar o refinamento opcional.', 'Enable an AI provider in Settings to use optional refinement.')
+                                : pick(
+                                    `Envia somente as páginas selecionadas (${selectedRefinePages.join(', ') || 'nenhuma'}) + rascunho local para a IA`,
+                                    `Sends ONLY the selected pages (${selectedRefinePages.join(', ') || 'none'}) + local draft to AI`
+                                  )
+                            }
+                            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#1D4ED8] bg-[#EFF6FF] border border-[#BFDBFE] rounded-md hover:bg-[#DBEAFE] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {refiningMode === 'visual_pages' ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                {pick('Refinando págs...', 'Refining pp...')}
+                              </>
+                            ) : (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                {pick(
+                                  `Refinar ${selectedRefinePages.length} Pág(s) (IA)`,
+                                  `Refine ${selectedRefinePages.length} Page(s) (AI)`
+                                )}
+                              </>
                             )}
-                          </>
+                          </button>
                         )}
-                      </button>
-                    )}
+    
+                      {onRefineMarkdownWithAi && rawRecord?.hasPdf && rawRecord.pdfBlob && (
+                        <button
+                          type="button"
+                          disabled={refining || !aiEnabled}
+                          onClick={handleTriggerFullPdfRefine}
+                          title={pick(
+                            'Opcional: envia o PDF inteiro ao modelo selecionado para transcrição integral',
+                            'Optional: sends the full PDF to the selected model for complete transcription'
+                          )}
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#475569] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md hover:bg-[#F1F5F9] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {refiningMode === 'full_pdf' ? (
+                            <>
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+                              {pick('Refinando PDF...', 'Refining PDF...')}
+                            </>
+                          ) : (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 text-[#64748B]" />
+                              {pick('PDF Completo (IA)', 'Full PDF (AI)')}
+                            </>
+                          )}
+                        </button>
+                      )}
+    
+                    </>
+                  )}
 
-                  {onRefineMarkdownWithAi && rawRecord?.hasPdf && rawRecord.pdfBlob && (
+                  {(onRefineVisualPagesWithAi || onRefineMarkdownWithAi) && rawRecord?.hasPdf && rawRecord.pdfBlob && (
                     <button
                       type="button"
-                      disabled={refining || !aiEnabled}
-                      onClick={handleTriggerFullPdfRefine}
-                      title={pick(
-                        'Opcional: envia o PDF inteiro ao modelo selecionado para transcrição integral',
-                        'Optional: sends the full PDF to the selected model for complete transcription'
-                      )}
-                      className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-[#475569] bg-[#F8FAFC] border border-[#CBD5E1] rounded-md hover:bg-[#F1F5F9] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      onClick={() => setToolsOpen((v) => !v)}
+                      aria-expanded={toolsOpen}
+                      title={pick('Refino por IA e seleção de páginas', 'AI refinement and page selection')}
+                      className={`inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                        toolsOpen
+                          ? 'bg-[#EFF6FF] text-[#1D4ED8] border-[#BFDBFE]'
+                          : 'bg-white text-[#475569] border-[#CBD5E1] hover:bg-[#F8FAFC]'
+                      }`}
                     >
-                      {refiningMode === 'full_pdf' ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
-                          {pick('Refinando PDF...', 'Refining PDF...')}
-                        </>
-                      ) : (
-                        <>
-                          <RefreshCw className="w-3.5 h-3.5 text-[#64748B]" />
-                          {pick('PDF Completo (IA)', 'Full PDF (AI)')}
-                        </>
-                      )}
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                      {pick('Refino IA', 'AI refine')}
                     </button>
                   )}
 
@@ -727,8 +900,8 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
               </div>
 
               {/* Optional per-page selector strip for targeted AI refinement */}
-              {rawRecord?.hasPdf && rawRecord.pdfBlob && (diag?.pageCount || 0) > 0 && (
-                <div className="px-5 py-2 border-b border-[#F1F5F9] bg-[#F8FAFC] flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
+              {toolsOpen && rawRecord?.hasPdf && rawRecord.pdfBlob && (diag?.pageCount || 0) > 0 && (
+                <div className="px-4 py-1.5 border-b border-[#F1F5F9] bg-[#F8FAFC] flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
                   <span className="font-medium text-[#475569] mr-1">
                     {pick('Páginas para refino opcional:', 'Pages for optional refine:')}
                   </span>
@@ -804,103 +977,25 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                   />
                 </div>
               ) : markdownViewMode === 'rendered' ? (
-                <div className="flex-1 overflow-y-auto px-6 py-6 bg-white">
-                  <article className="max-w-4xl mx-auto text-sm leading-relaxed text-[#1E293B] space-y-4">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkMath]}
-                      rehypePlugins={[rehypeKatex]}
-                      components={{
-                        h1: ({ children }) => (
-                          <h1 className="text-xl font-semibold text-[#0F172A] tracking-tight pt-2 pb-1.5 border-b border-[#E2E8F0]">
-                            {children}
-                          </h1>
-                        ),
-                        h2: ({ children }) => (
-                          <h2 className="text-base font-semibold text-[#0F172A] pt-4 pb-1 border-b border-[#F1F5F9]">
-                            {children}
-                          </h2>
-                        ),
-                        h3: ({ children }) => (
-                          <h3 className="text-sm font-semibold text-[#0F172A] pt-3">
-                            {children}
-                          </h3>
-                        ),
-                        h4: ({ children }) => (
-                          <h4 className="text-sm font-medium text-[#334155] pt-2">{children}</h4>
-                        ),
-                        p: ({ children }) => (
-                          <p className="text-sm leading-7 text-[#1E293B] break-words">{children}</p>
-                        ),
-                        ul: ({ children }) => (
-                          <ul className="list-disc pl-5 space-y-1.5 text-sm text-[#1E293B]">
-                            {children}
-                          </ul>
-                        ),
-                        ol: ({ children }) => (
-                          <ol className="list-decimal pl-5 space-y-1.5 text-sm text-[#1E293B]">
-                            {children}
-                          </ol>
-                        ),
-                        li: ({ children }) => <li className="leading-6">{children}</li>,
-                        blockquote: ({ children }) => (
-                          <blockquote className="px-4 py-3 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-sm text-[#334155]">
-                            {children}
-                          </blockquote>
-                        ),
-                        table: ({ children }) => (
-                          <div className="my-4 overflow-x-auto border border-[#E2E8F0] rounded-md">
-                            <table className="w-full border-collapse text-xs text-left font-mono tabular-nums">
-                              {children}
-                            </table>
-                          </div>
-                        ),
-                        thead: ({ children }) => (
-                          <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#334155]">
-                            {children}
-                          </thead>
-                        ),
-                        tbody: ({ children }) => (
-                          <tbody className="divide-y divide-[#F1F5F9]">{children}</tbody>
-                        ),
-                        th: ({ children }) => (
-                          <th className="px-3 py-2 font-semibold whitespace-nowrap">{children}</th>
-                        ),
-                        td: ({ children }) => (
-                          <td className="px-3 py-2 text-[#0F172A] align-top">{children}</td>
-                        ),
-                        pre: ({ children }) => (
-                          <pre className="p-3.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] overflow-x-auto text-xs font-mono leading-relaxed text-[#0F172A]">
-                            {children}
-                          </pre>
-                        ),
-                        code: ({ className, children, ...props }) => {
-                          const isBlock = Boolean(className);
-                          return isBlock ? (
-                            <code className={className} {...props}>
-                              {children}
-                            </code>
-                          ) : (
-                            <code
-                              className="px-1.5 py-0.5 rounded bg-[#F1F5F9] text-[#0F172A] font-mono text-xs"
-                              {...props}
-                            >
-                              {children}
-                            </code>
-                          );
-                        },
-                        a: ({ children }) => (
-                          <span className="text-[#1E293B] break-words">{children}</span>
-                        ),
-                        hr: () => <hr className="my-4 border-[#E2E8F0]" />,
-                      }}
-                    >
-                      {markdownContent}
-                    </ReactMarkdown>
-                  </article>
-                </div>
+                <MarkdownReader
+                  markdown={markdownContent}
+                  prefs={prefs}
+                  outline={readerOutline}
+                  onOutlineChange={setReaderOutline}
+                  activeHeadingId={activeHeadingId}
+                  onActiveHeadingChange={setActiveHeadingId}
+                  jumpTo={jumpTo}
+                  onJump={(id) => setJumpTo({ id, nonce: Date.now() })}
+                  outlineOpen={outlineOpen}
+                  onCloseOutline={() => setOutlineOpen(false)}
+                  isNarrow={isNarrow}
+                />
               ) : (
-                <div className="flex-1 overflow-y-auto p-5 bg-[#F8FAFC]/50">
-                  <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-[#0F172A]">
+                <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5 bg-[#F8FAFC]/50">
+                  <pre
+                    style={{ fontSize: `${Math.round(12 * (prefs.zoom / 100))}px` }}
+                    className="mx-auto max-w-5xl whitespace-pre-wrap break-words font-mono leading-relaxed text-[#0F172A]"
+                  >
                     {filteredLinesPreview}
                   </pre>
                 </div>

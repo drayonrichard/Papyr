@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
-import { Bot, FileSearch, RefreshCw, ShieldCheck } from 'lucide-react';
+import React from 'react';
+import { Bot, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ResearchProject } from '../types';
 import type { FullBackupEnvelope } from '../utils/projectDb';
-import { safeFetchJson, type LocalProviderStatus } from '../utils/safeFetch';
+import type { LocalProviderStatus } from '../utils/safeFetch';
 import { AiCredentialsPanel } from './AiCredentialsPanel';
 import { CloudBackupPanel } from './CloudBackupPanel';
+import { DoclingPanel } from './DoclingPanel';
 import { useI18n } from '../i18n/I18nContext';
 
 interface BackupSettingsViewProps {
@@ -29,28 +30,6 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
   onRestoreAllProjects,
 }) => {
   const { pick } = useI18n();
-  const [doclingChecking, setDoclingChecking] = useState(false);
-  const [doclingStatus, setDoclingStatus] = useState<{
-    available: boolean;
-    baseUrl: string | null;
-  } | null>(null);
-
-  const handleCheckDocling = async () => {
-    setDoclingChecking(true);
-    try {
-      const res = await safeFetchJson<{ available?: boolean; baseUrl?: string | null }>(
-        '/api/pdf/docling/detect',
-        { method: 'POST' }
-      );
-      setDoclingStatus({
-        available: Boolean(res.ok && res.data?.available),
-        baseUrl: res.data?.baseUrl ?? null,
-      });
-    } finally {
-      setDoclingChecking(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div>
@@ -59,8 +38,8 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
         </h1>
         <p className="mt-1 text-sm text-[#475569] max-w-2xl">
           {pick(
-            'Altere o provedor e o modelo padrão de IA a qualquer momento (Gemini, OpenAI GPT, Anthropic Claude, Ollama/LM Studio ou Sem IA), gerencie backups locais (.papyr.json.gz) e sincronize seus projetos.',
-            'Switch your AI provider and default model anytime (Gemini, OpenAI GPT, Anthropic Claude, Ollama/LM Studio, or No AI), manage local backups (.papyr.json.gz), and sync your projects.'
+            'Altere o provedor e o modelo padrão de IA a qualquer momento (Gemini, OpenAI GPT, Anthropic Claude, Ollama/LM Studio ou Sem IA), escolha o motor de conversão de PDF (nativo ou IBM Docling), gerencie backups locais (.papyr.json.gz) e sincronize seus projetos.',
+            'Switch your AI provider and default model anytime (Gemini, OpenAI GPT, Anthropic Claude, Ollama/LM Studio, or No AI), choose the PDF conversion engine (native or IBM Docling), manage local backups (.papyr.json.gz), and sync your projects.'
           )}
         </p>
       </div>
@@ -109,6 +88,10 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           showAcademicKeys
         />
       </section>
+
+      <div id="pdf-engine-settings" className="scroll-mt-6">
+        <DoclingPanel />
+      </div>
 
       <CloudBackupPanel
         projects={projects}
@@ -162,39 +145,6 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({
           </button>
         </div>
 
-        <div className="pt-3 border-t border-[#F1F5F9] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[#64748B]">
-            <FileSearch className="w-4 h-4 text-[#059669] shrink-0" />
-            <span className="font-medium text-[#0F172A]">
-              {pick('Motor Local PDF → .MD:', 'Local PDF → .MD Engine:')}
-            </span>
-            <span>
-              {doclingStatus === null
-                ? pick(
-                    'Node.js nativo + KaTeX (IBM Docling opcional em 127.0.0.1:5001)',
-                    'Native Node.js + KaTeX (optional IBM Docling on 127.0.0.1:5001)'
-                  )
-                : doclingStatus.available
-                ? pick(
-                    `IBM Docling ativo em ${doclingStatus.baseUrl || '127.0.0.1:5001'} (0 tokens)`,
-                    `IBM Docling active at ${doclingStatus.baseUrl || '127.0.0.1:5001'} (0 tokens)`
-                  )
-                : pick(
-                    'Docling não detectado em 127.0.0.1:5001 — usando extrator Node.js nativo + KaTeX',
-                    'Docling not detected on 127.0.0.1:5001 — using native Node.js + KaTeX extractor'
-                  )}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleCheckDocling()}
-            disabled={doclingChecking}
-            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#059669] bg-[#ECFDF5] border border-[#A7F3D0] rounded-md hover:bg-[#D1FAE5] disabled:opacity-50 whitespace-nowrap"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${doclingChecking ? 'animate-spin' : ''}`} />
-            {pick('Verificar IBM Docling Local', 'Check Local IBM Docling')}
-          </button>
-        </div>
       </section>
     </div>
   );

@@ -672,6 +672,14 @@ export default function App() {
   const stage3Unlocked = downloadedValidCount >= 1;
   const stage4AndExportUnlocked = downloadedAndValidatedCount >= 1;
 
+  // Opens Settings and scrolls to the optional PDF engine (IBM Docling) card once it has rendered
+  const openPdfEngineSettings = useCallback(() => {
+    setActiveSection('backup');
+    window.setTimeout(() => {
+      document.getElementById('pdf-engine-settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 120);
+  }, []);
+
   const getSectionLockInfo = useCallback(
     (
       sectionId: AppSection
@@ -3276,6 +3284,7 @@ export default function App() {
                 setActiveSection('articles');
               }}
               onGoToImportStep={() => setActiveSection('import')}
+              onOpenPdfEngineSettings={openPdfEngineSettings}
             />
           )}
 
