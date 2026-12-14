@@ -1,5 +1,7 @@
 import React, { useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   FolderPlus,
@@ -17,6 +19,7 @@ import {
 } from '../utils/projectDb';
 import type { AIProviderId, LocalProviderStatus } from '../utils/safeFetch';
 import { AiCredentialsPanel } from './AiCredentialsPanel';
+import { DoclingPanel } from './DoclingPanel';
 import { useI18n } from '../i18n/I18nContext';
 
 const ONBOARDING_PROVIDERS: AIProviderId[] = [
@@ -62,6 +65,13 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
 
   const isServerAiConfigured = Boolean(providerStatus?.configured);
   const step2Unlocked = isServerAiConfigured || aiVerified;
+  const [manualStep, setManualStep] = useState<1 | 2 | null>(null);
+  const currentStep: 1 | 2 = manualStep ?? (aiVerified ? 2 : 1);
+
+  const goToStep = (next: 1 | 2) => {
+    setManualStep(next);
+    window.scrollTo({ top: 0 });
+  };
 
   const handleSubmitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -159,7 +169,42 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
           </p>
         </div>
 
+        <ol className="flex items-center gap-3 text-xs font-medium" aria-label={pick('Progresso', 'Progress')}>
+          {[
+            { n: 1 as const, label: pick('Provedor de IA', 'AI Provider') },
+            { n: 2 as const, label: pick('Primeiro Projeto', 'First Project') },
+          ].map((item, idx) => {
+            const done = item.n === 1 && currentStep === 2;
+            const active = currentStep === item.n;
+            return (
+              <React.Fragment key={item.n}>
+                {idx > 0 && <li aria-hidden className="h-px w-8 bg-[#CBD5E1]" />}
+                <li
+                  aria-current={active ? 'step' : undefined}
+                  className={`inline-flex items-center gap-2 ${
+                    active ? 'text-[#1D4ED8]' : done ? 'text-[#15803D]' : 'text-[#94A3B8]'
+                  }`}
+                >
+                  <span
+                    className={`w-5 h-5 rounded-full flex items-center justify-center text-[11px] font-bold ${
+                      active
+                        ? 'bg-[#1D4ED8] text-white'
+                        : done
+                        ? 'bg-[#DCFCE7] text-[#15803D]'
+                        : 'bg-[#F1F5F9] text-[#94A3B8]'
+                    }`}
+                  >
+                    {done ? <Check className="w-3 h-3" /> : item.n}
+                  </span>
+                  {item.label}
+                </li>
+              </React.Fragment>
+            );
+          })}
+        </ol>
+
         {/* STEP 1: Configure & Validate AI Provider */}
+        {currentStep === 1 && (
         <section
           className={`bg-white border rounded-lg p-6 space-y-4 transition-colors ${
             aiVerified && isServerAiConfigured
@@ -224,8 +269,22 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
             onVerified={(next) => {
               onProviderStatusChange(next);
               setAiVerified(true);
+              goToStep(2);
             }}
           />
+
+          {step2Unlocked && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => goToStep(2)}
+                className="inline-flex items-center gap-2 h-9 px-4 text-xs font-semibold text-white bg-[#1D4ED8] rounded-md hover:bg-[#1E40AF] transition-colors"
+              >
+                {pick('Continuar para o Projeto', 'Continue to Project')}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#F1F5F9]">
             <span className="text-[11px] text-[#64748B]">
@@ -242,8 +301,10 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
             </span>
           </div>
         </section>
+        )}
 
         {/* STEP 2: Create First Research Project (or Restore Backup) */}
+        {currentStep === 2 && (
         <section
           className={`bg-white border border-[#E2E8F0] rounded-lg p-6 space-y-5 transition-opacity ${
             step2Unlocked ? 'opacity-100' : 'opacity-60'
@@ -308,6 +369,20 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
             <div className="p-3 rounded-md bg-[#FEF2F2] border border-[#FECACA] text-xs text-[#991B1B]">
               {restoreError}
             </div>
+          )}
+
+          {step2Unlocked && (
+            <details className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3">
+              <summary className="cursor-pointer text-xs font-medium text-[#334155]">
+                {pick(
+                  'Opcional: melhorar tabelas e fórmulas dos PDFs (IBM Docling)',
+                  'Optional: improve PDF tables and formulas (IBM Docling)'
+                )}
+              </summary>
+              <div className="mt-3">
+                <DoclingPanel />
+              </div>
+            </details>
           )}
 
           <form onSubmit={(e) => void handleSubmitCreate(e)} className="space-y-4">
@@ -422,7 +497,15 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end pt-2">
+            <div className="flex items-center justify-between pt-2">
+              <button
+                type="button"
+                onClick={() => goToStep(1)}
+                className="inline-flex items-center gap-1.5 h-10 px-3 text-xs font-medium text-[#475569] hover:text-[#0F172A]"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                {pick('Alterar provedor de IA', 'Change AI provider')}
+              </button>
               <button
                 type="submit"
                 disabled={!step2Unlocked || !projectName.trim() || isCreating}
@@ -434,6 +517,7 @@ export const FirstRunOnboardingView: React.FC<FirstRunOnboardingViewProps> = ({
             </div>
           </form>
         </section>
+        )}
       </main>
 
       {/* Repository Footer */}

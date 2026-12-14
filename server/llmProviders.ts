@@ -619,6 +619,15 @@ function describeNetworkError(err: unknown, secrets: string[]): string {
   return sanitizeUpstreamDetail(`${msg}${cause}`, secrets);
 }
 
+function isTlsCertificateError(lowerMessage: string): boolean {
+  return (
+    lowerMessage.includes('local issuer certificate') ||
+    lowerMessage.includes('self-signed certificate') ||
+    lowerMessage.includes('self signed certificate') ||
+    lowerMessage.includes('unable to verify the first certificate')
+  );
+}
+
 async function probeGoogle(cfg: ProviderConfig): Promise<ProviderTestResult> {
   try {
     const ai = createGoogleGenAIClient(cfg);
@@ -656,10 +665,13 @@ async function probeGoogle(cfg: ProviderConfig): Promise<ProviderTestResult> {
     } else if (lower.includes('fetch failed') || lower.includes('enotfound') || lower.includes('econnrefused') || lower.includes('deadline')) {
       code = 'unreachable';
     }
-    const hint =
+    let hint =
       cfg.id === 'vertex' && !cfg.apiKey
         ? ' Verifique o ID do projeto, a região e se as Application Default Credentials estão ativas (gcloud auth application-default login).'
         : '';
+    if (isTlsCertificateError(lower)) {
+      hint = ' Certificado TLS não confiável (provável proxy corporativo com inspeção SSL). Inicie o servidor com "node --use-system-ca server.ts" (npm start já faz isso) ou defina NODE_EXTRA_CA_CERTS apontando para o certificado raiz da empresa.';
+    }
     return { ok: false, provider: cfg.id, code, message: `${raw}${hint}` };
   }
 }

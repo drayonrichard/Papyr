@@ -42,6 +42,12 @@ import {
   verifyProviderApiKey,
 } from './server/academicSearch.ts';
 import { probeDoclingServer } from './server/doclingClient.ts';
+import {
+  doclingManager,
+  readDoclingState,
+  validateModelsSource,
+  writeDoclingState,
+} from './server/doclingManager.ts';
 import { evaluateAiPageReplacement } from './server/markdownPostProcess.ts';
 import { getActiveAIProvider, getAIProviderStatus } from './server/aiProvider.ts';
 import {
@@ -333,9 +339,10 @@ function requireLocalSession(
 // Lightweight per-client sliding-window rate limiter for scraping and AI endpoints
 const rateLimitBuckets = new Map<string, number[]>();
 
-function createRateLimiter(maxRequests: number, windowMs: number) {
+function createRateLimiter(maxRequests: number, windowMs: number, scope = 'api') {
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    const clientKey = String(req.ip || req.socket.remoteAddress || 'local');
+    // Each limiter keeps its own bucket: sharing one counter made a dedicated limiter also count all other API traffic
+    const clientKey = `${scope}:${String(req.ip || req.socket.remoteAddress || 'local')}`;
     const now = Date.now();
     const cutoff = now - windowMs;
     const timestamps = (rateLimitBuckets.get(clientKey) || []).filter((ts) => ts > cutoff);
@@ -507,13 +514,90 @@ app.post('/api/ai/local/detect', async (_req, res) => {
   }
 });
 
-// Detects optional local IBM Docling server (loopback 127.0.0.1:5001)
+// Optional local IBM Docling: opt-in, requirements preflight and one-click activation.
+// Everything here is loopback-only and runs behind the local session + rate limiter above.
+const doclingActionLimiter = createRateLimiter(10, 60_000, 'docling-actions');
+
+app.get('/api/pdf/docling/status', (_req, res) => {
+  return res.json(doclingManager.getStatus());
+});
+
+// Manual check of the user's own server (does not require the opt-in to be enabled)
 app.post('/api/pdf/docling/detect', async (_req, res) => {
   try {
-    const status = await probeDoclingServer({ forceRefresh: true });
+    const status = await probeDoclingServer({ forceRefresh: true, ignoreOptIn: true });
     return res.json(status);
   } catch {
     return res.json({ available: false, baseUrl: null });
+  }
+});
+
+// Verifies every requirement (Python, safe path, disk, PyPI, Hugging Face, port) without installing anything
+app.post('/api/pdf/docling/preflight', doclingActionLimiter, async (_req, res) => {
+  try {
+    const result = await doclingManager.preflight();
+    return res.json({ ...result, status: doclingManager.getStatus() });
+  } catch {
+    return res.status(500).json({ error: 'Falha ao verificar os requisitos do Docling.' });
+  }
+});
+
+// Starts the one-click activation in the background; poll /status for progress.
+// Optional body { modelsSource }: absolute path of a weights folder downloaded on another network.
+app.post('/api/pdf/docling/enable', doclingActionLimiter, (req, res) => {
+  const rawSource: unknown = req.body?.modelsSource;
+  let modelsSource: string | undefined;
+  if (rawSource !== undefined && rawSource !== null && rawSource !== '') {
+    const status = doclingManager.getStatus();
+    const checked = validateModelsSource(
+      rawSource,
+      path.join(status.homeDir, 'models'),
+      status.homeDir
+    );
+    if (!checked.ok) {
+      return res.status(400).json({ error: checked.detail });
+    }
+    modelsSource = checked.resolved;
+  }
+  if (!doclingManager.startActivation({ modelsSource })) {
+    return res.status(409).json({ error: 'Já existe uma ativação do Docling em andamento.' });
+  }
+  return res.status(202).json(doclingManager.getStatus());
+});
+
+app.post('/api/pdf/docling/cancel', (_req, res) => {
+  return res.json({ cancelled: doclingManager.cancel(), status: doclingManager.getStatus() });
+});
+
+// Turns Docling off (stops the managed server); the native extractor keeps working
+app.post('/api/pdf/docling/disable', async (_req, res) => {
+  try {
+    doclingManager.cancel();
+    await doclingManager.disable();
+    return res.json(doclingManager.getStatus());
+  } catch {
+    return res.status(500).json({ error: 'Falha ao desativar o Docling.' });
+  }
+});
+
+// Opt-in for a server the user runs by hand (address comes from DOCLING_BASE_URL, loopback only)
+app.post('/api/pdf/docling/external', async (req, res) => {
+  try {
+    const enable = req.body?.enabled === true;
+    if (!enable) {
+      writeDoclingState({ enabled: false, mode: 'external' });
+      return res.json(doclingManager.getStatus());
+    }
+    const probe = await probeDoclingServer({ forceRefresh: true, ignoreOptIn: true });
+    if (!probe.available || !probe.baseUrl) {
+      return res.status(400).json({
+        error: 'Nenhum servidor Docling respondeu no endereço informado. Inicie o docling-serve e tente novamente.',
+      });
+    }
+    writeDoclingState({ enabled: true, mode: 'external', baseUrl: probe.baseUrl });
+    return res.json(doclingManager.getStatus());
+  } catch {
+    return res.status(500).json({ error: 'Falha ao configurar o Docling externo.' });
   }
 });
 
@@ -1370,7 +1454,7 @@ app.post('/api/articles/extract-sections', async (req, res) => {
             needResults,
             needConclusion,
           },
-          { model, allowFallback }
+          { model, allowFallback, signal: createResponseAbortSignal(res) }
         );
         if (needIntroduction && aiSections.introductionText) {
           introductionText = normalizeAcademicSectionText(aiSections.introductionText);
@@ -1477,7 +1561,7 @@ app.post('/api/articles/upload-pdf', upload.single('pdf'), async (req, res) => {
       const allowFallback = req.body?.allowFallback !== 'false';
       const geminiExtracted = await getActiveAIProvider().extractConclusionFromPdf(
         req.file.buffer.toString('base64'),
-        { model, allowFallback }
+        { model, allowFallback, signal: createResponseAbortSignal(res) }
       );
       if (geminiExtracted.length >= 80) {
         conclusionText = geminiExtracted;
@@ -1900,7 +1984,7 @@ app.post('/api/framework/extract-base-pdf', upload.single('pdf'), async (req, re
         researchTopic: researchTopic || undefined,
         researchObjective: researchObjective || undefined,
       },
-      { model, allowFallback }
+      { model, allowFallback, signal: createResponseAbortSignal(res) }
     );
 
     return res.json({
@@ -1951,7 +2035,7 @@ app.post('/api/synthesis/custom-view', async (req, res) => {
         view,
         articles,
       },
-      { model, allowFallback }
+      { model, allowFallback, signal: createResponseAbortSignal(res) }
     );
 
     return res.json(result);
@@ -2016,6 +2100,17 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled promise rejection in server:', reason);
 });
 
+// Never leave the managed Docling child process behind
+process.on('exit', () => {
+  void doclingManager.stop();
+});
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    void doclingManager.stop();
+    process.exit(0);
+  });
+}
+
 async function startServer() {
   const httpServer = http.createServer(app);
   httpServer.keepAliveTimeout = 65000;
@@ -2052,6 +2147,13 @@ async function startServer() {
         isProduction ? 'production' : 'development'
       })`
     );
+    // Recover from a previous crash: a docling server left running without its parent Papyr process
+    void doclingManager.reapOrphan().catch(() => undefined);
+    // Only if the user opted in earlier: bring the managed Docling server back up in the background
+    const doclingState = readDoclingState();
+    if (doclingState.enabled && doclingState.mode === 'managed') {
+      void doclingManager.ensureStarted().catch(() => undefined);
+    }
   });
 }
 
