@@ -4,6 +4,13 @@ import * as cheerio from 'cheerio';
 import { convert as convertPdfToMarkdownCore, MAX_FILE_SIZE as PDF2MD_MAX_FILE_SIZE } from '@pdf2md/core';
 import { convertPdfWithLocalDocling } from './doclingClient.ts';
 import { postProcessScientificMarkdown } from './markdownPostProcess.ts';
+import { injectGridlessTables, type NativeTextItem } from './nativeTables.ts';
+
+let nativeTableRebuildEnabled = true;
+/** Test hook: turns the gridless table rebuild off/on to compare against the plain @pdf2md/core output. */
+export function __setNativeTableRebuildForTests(enabled: boolean): void {
+  nativeTableRebuildEnabled = enabled;
+}
 import { PDFDocument } from 'pdf-lib';
 import { getDocumentProxy, getResolvedPDFJS } from 'unpdf';
 import type {
@@ -1630,10 +1637,26 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
   const pageCount = pdfProxy.numPages;
   const visualPagesDetected: PdfVisualPageSignal[] = [];
   const unpdfPageTexts: string[] = [];
+  const nativeItemsByPage = new Map<number, NativeTextItem[]>();
+  const mathFontKeysByPage = new Map<number, Set<string>>();
 
   for (let p = 1; p <= pageCount; p++) {
     const page = await pdfProxy.getPage(p);
     const tc = await page.getTextContent();
+    const pageViewport = page.getViewport({ scale: 1 });
+    const pageNativeItems: NativeTextItem[] = [];
+    for (const raw of tc.items) {
+      if (!('str' in raw) || typeof raw.str !== 'string' || raw.str.trim().length === 0) continue;
+      pageNativeItems.push({
+        str: raw.str,
+        x: raw.transform[4],
+        y: pageViewport.height - raw.transform[5],
+        width: raw.width,
+        height: raw.height || Math.abs(raw.transform[3]),
+        fontKey: raw.fontName,
+      });
+    }
+    nativeItemsByPage.set(p, pageNativeItems);
     let pageStr = '';
     const pageFontNames = new Set<string>();
     for (const item of tc.items) {
@@ -1667,7 +1690,9 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
         const family = typeof styleVal?.fontFamily === 'string' ? styleVal.fontFamily : '';
         if (PDF_MATH_FONT_REGEX.test(fontKey) || PDF_MATH_FONT_REGEX.test(family)) {
           hasMathFont = true;
-          break;
+          const keys = mathFontKeysByPage.get(p) ?? new Set<string>();
+          keys.add(fontKey);
+          mathFontKeysByPage.set(p, keys);
         }
       }
     }
@@ -1800,15 +1825,52 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
 
   const doclingRes = await convertPdfWithLocalDocling(buffer, pageCount);
   if (doclingRes && doclingRes.markdown.trim().length > 0) {
+    let doclingRemovedLinks = 0;
     const cleanedDoclingPages = doclingRes.pageMarkdowns.map((pg) => {
       const stripped = stripAllMarkdownLinks(pg);
-      removedSpuriousLinksCount += stripped.removedCount;
+      doclingRemovedLinks += stripped.removedCount;
       return stripped.markdown;
     });
-    finalPageMarkdowns = cleanedDoclingPages;
-    finalMarkdown = assemblePageMarkdowns(cleanedDoclingPages);
-    finalSource = 'local_docling';
-    localEngine = 'docling';
+    const doclingMarkdown = assemblePageMarkdowns(cleanedDoclingPages);
+    const doclingDiag = computeTextIntegrityDiagnostics({
+      pageCount,
+      extractedPages: cleanedDoclingPages.filter((t) => t.trim().length > 0).length,
+      pdfStreamNonWsChars,
+      rawText: doclingMarkdown,
+    });
+    // Docling replaces the native result only when it does not lose text or encoding quality;
+    // the tolerance absorbs table pipes and LaTeX rewriting that change the character count.
+    const DOCLING_COVERAGE_TOLERANCE_PCT = 5;
+    const coverageOk =
+      pdfStreamNonWsChars < 100 ||
+      doclingDiag.charCoveragePct >= diagnostics.charCoveragePct - DOCLING_COVERAGE_TOLERANCE_PCT;
+    const encodingOk = doclingDiag.corruptedGlyphPct <= diagnostics.corruptedGlyphPct + 0.5;
+    const notEmptied = doclingDiag.integrityStatus !== 'scanned_or_empty' ||
+      diagnostics.integrityStatus === 'scanned_or_empty';
+    if (coverageOk && encodingOk && notEmptied) {
+      removedSpuriousLinksCount += doclingRemovedLinks;
+      finalPageMarkdowns = cleanedDoclingPages;
+      finalMarkdown = doclingMarkdown;
+      finalSource = 'local_docling';
+      localEngine = 'docling';
+    }
+  }
+
+  // 4b. Native engine only: rebuild gridless tables that @pdf2md/core left as plain lines. Docling already does
+  // its own table recognition, and the rebuild only reformats words that are already on the page.
+  let nativeTablesRebuilt = 0;
+  if (localEngine === 'node_native' && nativeTableRebuildEnabled) {
+    finalPageMarkdowns = finalPageMarkdowns.map((pg, idx) => {
+      try {
+        const rebuilt = injectGridlessTables(pg, nativeItemsByPage.get(idx + 1) ?? [], {
+          mathFontKeys: mathFontKeysByPage.get(idx + 1),
+        });
+        nativeTablesRebuilt += rebuilt.injected;
+        return rebuilt.markdown;
+      } catch {
+        return pg;
+      }
+    });
   }
 
   // 5. Deterministic GFM table repair & KaTeX formula validation on every page
@@ -1837,6 +1899,7 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
     formulaCount: Math.max(diagnostics.formulaCount || 0, totalValidFormulas + totalInvalidFormulas),
     invalidFormulaCount: totalInvalidFormulas,
     localEngine,
+    nativeTablesRebuilt,
   };
 
   return {

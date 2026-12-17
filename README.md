@@ -104,6 +104,18 @@ npm run dev
 Open in your browser:
 **[http://localhost:15547](http://localhost:15547)**
 
+### Optional: better tables and formulas with IBM Docling
+
+Papyr converts PDFs with a built-in Node.js extractor. It keeps the text and, since it rebuilds tables from the position of the words (no grid lines needed, multi-line cells joined), tables come out as Markdown tables whenever the columns are separated by clear white gaps and the page has a "Table N" caption or at least 6 rows. When it is not sure it leaves the original lines untouched, and it only reformats words that are already on the page. Math symbols, however, can still be lost. [IBM Docling](https://github.com/docling-project/docling-serve) recovers both, but it is **optional**: the app works fully without it, and it is off by default.
+
+**One-click activation.** Open **Settings → PDF to .MD engine (optional) → Enable automatically**. Papyr first checks, without installing anything, that it can really do it: Python 3.10+, about 8 GB free disk, a safe folder (not OneDrive/Dropbox), and access to `pypi.org` and `huggingface.co`. If your network blocks Hugging Face (common with corporate proxies such as Zscaler) it stops right there and keeps using the native extractor. When every check passes it creates an isolated environment in `~/.papyr/docling`, installs a pinned `docling-serve` version (wheels only; on platforms with a lock in `server/doclingLocks/` every dependency is verified by SHA-256, currently Windows x64 with Python 3.12), downloads the models, starts the server on `127.0.0.1` with a random API key, and runs a test conversion. You can cancel at any time and turn it off afterwards. The result of each PDF is only used when it does not lose text compared with the native one.
+
+**Network blocks Hugging Face?** Download the models on another network or computer with `pip install docling-serve==1.43.0` and `python -m docling.cli.tools models download --output-dir docling-models`, copy that folder here, and use *I already downloaded the models* in the same card (full path). Papyr copies only the expected subfolders and then no longer needs `huggingface.co`.
+
+**Regenerating the lock.** `node scripts/generateDoclingLock.ts` writes the hashed lock for the platform and Python you run it on.
+
+**Manual / advanced.** If you already run `docling-serve` yourself, expand *Advanced* in the same card, enter its address (only `localhost` / `127.0.0.1` are accepted) and save.
+
 ---
 
 ## 4. Quick Usability Guide (4-Stage Workflow)

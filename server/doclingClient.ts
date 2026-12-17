@@ -8,6 +8,7 @@
  *     Docling is not installed or not running.
  */
 import { getCredential } from './credentialStore.ts';
+import { doclingManager, readDoclingState } from './doclingManager.ts';
 import { isLoopbackHostname } from './localSecurity.ts';
 
 const DEFAULT_DOCLING_ORIGIN = 'http://127.0.0.1:5001';
@@ -35,11 +36,41 @@ export function __resetDoclingHealthCacheForTests(): void {
   healthCache = null;
 }
 
+export interface DoclingEndpoint {
+  baseUrl: string;
+  apiKey?: string;
+}
+
+/**
+ * Decides which Docling server (if any) may be used.
+ *  - an explicit `baseUrlOverride` always wins (tests and the manual "check" action);
+ *  - otherwise Docling is used ONLY when the user opted in and a server is actually available:
+ *    the managed server (with its per-run API key) or the user's own loopback server.
+ */
+export function resolveDoclingEndpoint(
+  opts: { baseUrlOverride?: string; ignoreOptIn?: boolean } = {}
+): DoclingEndpoint | null {
+  if (opts.baseUrlOverride !== undefined) {
+    const base = resolveLocalDoclingBaseUrl(opts.baseUrlOverride);
+    return base ? { baseUrl: base } : null;
+  }
+  const state = readDoclingState();
+  if (!opts.ignoreOptIn && !state.enabled) return null;
+  if (state.mode === 'managed') {
+    const managed = doclingManager.getManagedEndpoint();
+    if (managed) return managed;
+    if (!opts.ignoreOptIn) return null;
+  }
+  const base = resolveLocalDoclingBaseUrl();
+  return base ? { baseUrl: base } : null;
+}
+
 export async function probeDoclingServer(
-  opts: { baseUrlOverride?: string; forceRefresh?: boolean } = {}
+  opts: { baseUrlOverride?: string; forceRefresh?: boolean; ignoreOptIn?: boolean } = {}
 ): Promise<{ available: boolean; baseUrl: string | null }> {
-  const baseUrl = resolveLocalDoclingBaseUrl(opts.baseUrlOverride);
-  if (!baseUrl) return { available: false, baseUrl: null };
+  const endpoint = resolveDoclingEndpoint(opts);
+  if (!endpoint) return { available: false, baseUrl: null };
+  const baseUrl = endpoint.baseUrl;
 
   if (
     !opts.forceRefresh &&
@@ -53,9 +84,13 @@ export async function probeDoclingServer(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
   try {
-    const res = await fetch(`${baseUrl}/health`, {
+    // `/ready` (not `/health`) also requires the models to be loaded, so "available" means usable.
+    const res = await fetch(`${baseUrl}/ready`, {
       method: 'GET',
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        ...(endpoint.apiKey ? { 'X-Api-Key': endpoint.apiKey } : {}),
+      },
       signal: controller.signal,
     });
     const ok = res.ok;
@@ -85,6 +120,8 @@ export async function convertPdfWithLocalDocling(
   expectedPageCount: number,
   opts: { baseUrlOverride?: string; filename?: string; signal?: AbortSignal } = {}
 ): Promise<DoclingConversionResult | null> {
+  const endpoint = resolveDoclingEndpoint({ baseUrlOverride: opts.baseUrlOverride });
+  if (!endpoint) return null;
   const probe = await probeDoclingServer({ baseUrlOverride: opts.baseUrlOverride });
   if (!probe.available || !probe.baseUrl) return null;
 
@@ -105,6 +142,7 @@ export async function convertPdfWithLocalDocling(
     const res = await fetch(`${probe.baseUrl}/v1/convert/file`, {
       method: 'POST',
       body: form,
+      headers: endpoint.apiKey ? { 'X-Api-Key': endpoint.apiKey } : undefined,
       signal: controller.signal,
     });
     if (!res.ok) return null;

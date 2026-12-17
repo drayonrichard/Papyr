@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import {
@@ -9,6 +10,7 @@ import {
   DOCLING_PAGE_BREAK_PLACEHOLDER,
   resolveLocalDoclingBaseUrl,
 } from '../server/doclingClient.ts';
+import { writeDoclingState } from '../server/doclingManager.ts';
 import {
   evaluateAiPageReplacement,
   postProcessScientificMarkdown,
@@ -359,7 +361,7 @@ async function runUnitTests() {
   assert.equal(offlineDocling, null);
 
   const mockServer = http.createServer((req, res) => {
-    if (req.url === '/health') {
+    if (req.url === '/health' || req.url === '/ready') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ status: 'ok' }));
       return;
@@ -393,6 +395,79 @@ async function runUnitTests() {
     await new Promise<void>((resolve) => mockServer.close(() => resolve()));
   }
 
+  // 15. Docling is opt-in, and replaces the native result only when it does not lose text
+  const previousConfigDir = process.env.PAPYR_CONFIG_DIR;
+  const tmpConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papyr-pdf-test-'));
+  process.env.PAPYR_CONFIG_DIR = tmpConfigDir;
+  const syntheticPdf = await createSyntheticTestPdfBuffer();
+  delete process.env.DOCLING_BASE_URL;
+  __resetDoclingHealthCacheForTests();
+  const nativeOnly = await extractRawPdfWithDiagnostics(syntheticPdf);
+  assert.equal(nativeOnly.markdownSource, 'local_library');
+
+  const startDoclingMock = async (pages: string[]) => {
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/health' || req.url === '/ready') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'ok' }));
+        return;
+      }
+      if (req.url === '/v1/convert/file') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ document: { md_content: pages.join(DOCLING_PAGE_BREAK_PLACEHOLDER) } }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+    const a = srv.address();
+    assert(a && typeof a === 'object');
+    return { srv, url: `http://127.0.0.1:${a.port}` };
+  };
+
+  const goodMock = await startDoclingMock(
+    nativeOnly.pageMarkdowns.map((pg, i) => (i === 0 ? `${pg}\n\n| K | V |\n| --- | --- |\n| 1 | 2 |` : pg))
+  );
+  try {
+    process.env.DOCLING_BASE_URL = goodMock.url;
+    __resetDoclingHealthCacheForTests();
+    // server is up and answering, but the user never opted in: must stay on the native extractor
+    const notOptedIn = await extractRawPdfWithDiagnostics(syntheticPdf);
+    assert.equal(notOptedIn.markdownSource, 'local_library');
+
+    writeDoclingState({ enabled: true, mode: 'external' });
+    __resetDoclingHealthCacheForTests();
+    const accepted = await extractRawPdfWithDiagnostics(syntheticPdf);
+    assert.equal(accepted.markdownSource, 'local_docling');
+    assert.equal(accepted.diagnostics.localEngine, 'docling');
+
+    writeDoclingState({ enabled: false });
+    __resetDoclingHealthCacheForTests();
+    const optedOut = await extractRawPdfWithDiagnostics(syntheticPdf);
+    assert.equal(optedOut.markdownSource, 'local_library');
+  } finally {
+    await new Promise<void>((resolve) => goodMock.srv.close(() => resolve()));
+  }
+
+  const lossyMock = await startDoclingMock(['Only a short summary line.', 'Another short line here.']);
+  try {
+    process.env.DOCLING_BASE_URL = lossyMock.url;
+    writeDoclingState({ enabled: true, mode: 'external' });
+    __resetDoclingHealthCacheForTests();
+    const rejected = await extractRawPdfWithDiagnostics(syntheticPdf);
+    assert.equal(rejected.markdownSource, 'local_library');
+    assert.equal(rejected.diagnostics.localEngine, 'node_native');
+  } finally {
+    delete process.env.DOCLING_BASE_URL;
+    if (previousConfigDir === undefined) delete process.env.PAPYR_CONFIG_DIR;
+    else process.env.PAPYR_CONFIG_DIR = previousConfigDir;
+    fs.rmSync(tmpConfigDir, { recursive: true, force: true });
+    __resetDoclingHealthCacheForTests();
+    await new Promise<void>((resolve) => lossyMock.srv.close(() => resolve()));
+  }
+
+  console.log('  [OK] Docling é opt-in e só substitui o motor nativo quando não perde texto (aceita/rejeita)');
   console.log('  [OK] Reparo de tabelas GFM, validação real de LaTeX via KaTeX e guarda anti-regressão da IA');
   console.log('  [OK] Conector opcional IBM Docling (loopback SSRF guard, fallback offline e split por página)');
 }

@@ -1,7 +1,7 @@
 {
   "name": "papyr",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Drayon R. M. D. Silva (https://github.com/drayonrichard/Papyr)",
   "homepage": "https://github.com/drayonrichard/Papyr",
   "repository": {
@@ -10,19 +10,22 @@
   },
   "type": "module",
   "scripts": {
-    "dev": "node server.ts",
-    "start": "node server.ts",
+    "dev": "node --use-system-ca server.ts",
+    "start": "node --use-system-ca server.ts",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "npm run lint && npm run test:security && npm run test:pdf",
+    "test": "npm run lint && npm run test:security && npm run test:pdf && npm run test:tables && npm run test:reader && npm run test:docling",
     "test:security": "node scripts/testSecurityAndCredentials.ts",
-    "test:pdf": "node scripts/testPdfExtraction.ts"
+    "test:pdf": "node scripts/testPdfExtraction.ts",
+    "test:tables": "node scripts/testNativeTables.ts",
+    "test:reader": "node scripts/testReaderUtils.ts",
+    "test:docling": "node scripts/testDoclingManager.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
-    "@pdf2md/core": "^0.3.0",
+    "@pdf2md/core": "0.3.0",
     "cheerio": "^1.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
@@ -40,7 +43,10 @@
   },
   "overrides": {
     "katex": "^0.19.1",
-    "pdfjs-dist": ">=6.2.108"
+    "pdfjs-dist": "^6.5.0"
+  },
+  "engines": {
+    "node": ">=22.13.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

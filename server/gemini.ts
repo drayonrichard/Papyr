@@ -182,6 +182,8 @@ function getModelCaller(cfg: ProviderConfig, signal?: AbortSignal): ModelCaller 
       const response: GenerateContentResponse = await ai.models.generateContent({
         ...params,
         model: resolveSdkModelId(model),
+        // Without this the SDK keeps waiting for the full response after the user cancels
+        config: signal ? { ...(params.config ?? {}), abortSignal: signal } : params.config,
       });
       return { text: response.text, modelLabel: model };
     };
