@@ -1,0 +1,604 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Papyr — Revisão Sistemática, Validação e Síntese Científica</title>
+    <meta
+      name="description"
+      content="Plataforma local-first para revisão sistemática de literatura científica: descoberta acadêmica, conversão local PDF para Markdown (.MD), validação por coerência e síntese com IA multi-provedor."
+    />
+    <meta name="author" content="Drayon R. M. D. Silva" />
+    <link rel="canonical" href="https://drayonrichard.github.io/Papyr/" />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+
+    <meta property="og:title" content="Papyr — Revisão Sistemática, Validação e Síntese Científica" />
+    <meta
+      property="og:description"
+      content="Plataforma local-first de revisão sistemática de literatura com conversão PDF → .MD sem gasto automático de tokens, IA multi-provedor e modo 100% offline."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://drayonrichard.github.io/Papyr/" />
+    <meta name="twitter:card" content="summary" />
+    <meta name="twitter:title" content="Papyr — Revisão Sistemática de Literatura" />
+    <meta
+      name="twitter:description"
+      content="Local-first SLR platform with native PDF-to-Markdown conversion, KaTeX validation, and multi-provider AI synthesis."
+    />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Public+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main" data-i18n="skip">Pular para o conteúdo principal</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#top" aria-label="Papyr">
+          <img src="./favicon.svg" alt="" width="30" height="30" />
+          <span>Papyr</span>
+        </a>
+
+        <nav id="primary-nav" class="nav-links" aria-label="Navegação principal">
+          <a href="#workflow" data-i18n="nav.workflow">Fluxo</a>
+          <a href="#features" data-i18n="nav.features">Recursos</a>
+          <a href="#install" data-i18n="nav.install">Instalação</a>
+          <a href="#privacy" data-i18n="nav.privacy">Privacidade</a>
+          <a href="#cite" data-i18n="nav.cite">Citar</a>
+        </nav>
+
+        <div class="header-actions">
+          <div class="lang-switch" role="group" aria-label="Idioma / Language">
+            <button type="button" class="lang-btn" data-lang="pt-BR" aria-pressed="true">PT</button>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+          </div>
+
+          <a
+            class="btn btn-secondary btn-sm"
+            href="https://github.com/drayonrichard/Papyr"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+            </svg>
+            <span class="header-github-label" data-i18n="nav.github">GitHub</span>
+          </a>
+
+          <button
+            type="button"
+            id="menu-toggle"
+            class="menu-toggle"
+            aria-label="Abrir menu"
+            aria-controls="primary-nav"
+            aria-expanded="false"
+          >
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main">
+      <!-- Hero -->
+      <section id="top" class="hero">
+        <div class="container">
+          <div class="hero-badge">
+            <span class="dot" aria-hidden="true"></span>
+            <span data-i18n="hero.badge">Open Source · AGPL-3.0 · Local-First</span>
+          </div>
+
+          <h1 data-i18n="hero.title">Revisão Sistemática de Literatura do PDF à síntese científica</h1>
+
+          <p class="hero-lead" data-i18n="hero.lead">
+            Plataforma web local-first para descobrir artigos acadêmicos, converter PDFs em Markdown (.MD) sem gastar tokens automaticamente, validar evidências com rigor e sintetizar resultados com o provedor de IA que você escolher.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install" data-i18n="hero.ctaInstall">Instalação Rápida</a>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/drayonrichard/Papyr"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+              </svg>
+              <span data-i18n="hero.ctaGithub">Ver no GitHub</span>
+            </a>
+          </div>
+
+          <p class="hero-note">
+            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <span data-i18n="hero.note">
+              O Papyr executa localmente na sua máquina (Node.js + navegador), mantendo seus PDFs, dados e chaves de API sob seu controle — com modo 100% offline.
+            </span>
+          </p>
+        </div>
+      </section>
+
+      <!-- Stylized Workspace Preview -->
+      <!--
+        Para substituir este mockup por uma captura de tela real:
+        1. Salve a imagem em docs/assets/screenshot.png
+        2. Troque o conteúdo de .mockup-frame por:
+           <img src="./assets/screenshot.png" alt="Interface do Papyr" style="width:100%;display:block;" />
+      -->
+      <section class="preview-section" aria-label="Prévia da interface">
+        <div class="container">
+          <div class="mockup-frame">
+            <div class="mockup-topbar">
+              <div class="window-dots" aria-hidden="true">
+                <span></span><span></span><span></span>
+              </div>
+              <div class="mockup-url">http://127.0.0.1:3000</div>
+              <div class="mockup-provider" data-i18n="mockup.provider">Gemini Flash-Lite · 0 tokens no PDF</div>
+            </div>
+
+            <div class="mockup-body">
+              <aside class="mockup-sidebar" aria-hidden="true">
+                <div class="mockup-side-label" data-i18n="mockup.workspace">Fluxo RSL</div>
+                <div class="mockup-nav-item">
+                  <span data-i18n="mockup.nav1">Descoberta</span>
+                  <span class="mockup-count">148</span>
+                </div>
+                <div class="mockup-nav-item active">
+                  <span data-i18n="mockup.nav2">Biblioteca .MD</span>
+                  <span class="mockup-count">64</span>
+                </div>
+                <div class="mockup-nav-item">
+                  <span data-i18n="mockup.nav3">Validação</span>
+                  <span class="mockup-count">41</span>
+                </div>
+                <div class="mockup-nav-item">
+                  <span data-i18n="mockup.nav4">Síntese</span>
+                  <span class="mockup-count">19</span>
+                </div>
+              </aside>
+
+              <div class="mockup-main">
+                <div class="mockup-main-head">
+                  <h3 data-i18n="mockup.heading">Artigos convertidos localmente</h3>
+                  <div class="pill-row">
+                    <span class="pill pill-green" data-i18n="mockup.pill1">100% Local-First</span>
+                    <span class="pill pill-blue" data-i18n="mockup.pill2">KaTeX validado</span>
+                    <span class="pill" data-i18n="mockup.pill3">Refinamento IA opcional</span>
+                  </div>
+                </div>
+
+                <table class="mockup-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="mockup.colPaper">Artigo</th>
+                      <th data-i18n="mockup.colConv">Conversão</th>
+                      <th data-i18n="mockup.colStatus">Status</th>
+                      <th data-i18n="mockup.colScore">Score</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>
+                        <span class="paper-title">Systematic Mapping of Local-First Research Workflows</span>
+                        <span class="paper-meta">DOI: 10.1145/example.001 · 2025 · OpenAlex</span>
+                      </td>
+                      <td data-i18n="mockup.conv1">Node.js nativo · 12 págs.</td>
+                      <td><span class="pill pill-green" data-i18n="mockup.status1">Validado</span></td>
+                      <td><span class="score-num">9.4</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <span class="paper-title">Structural Extraction of Equations and Tables in PDFs</span>
+                        <span class="paper-meta">arXiv:2502.01234 · 2025 · arXiv</span>
+                      </td>
+                      <td data-i18n="mockup.conv2">IBM Docling · 18 págs.</td>
+                      <td><span class="pill pill-green" data-i18n="mockup.status2">Validado</span></td>
+                      <td><span class="score-num">8.9</span></td>
+                    </tr>
+                    <tr>
+                      <td>
+                        <span class="paper-title">Reproducible Evidence Synthesis in Software Engineering</span>
+                        <span class="paper-meta">DOI: 10.1109/example.042 · 2024 · Crossref</span>
+                      </td>
+                      <td data-i18n="mockup.conv3">Node.js + 2 págs. IA</td>
+                      <td><span class="pill pill-amber" data-i18n="mockup.status3">Em revisão</span></td>
+                      <td><span class="score-num">8.2</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4-Stage Workflow -->
+      <section id="workflow" class="section">
+        <div class="container">
+          <div class="section-header">
+            <div class="section-eyebrow" data-i18n="workflow.eyebrow">Como funciona</div>
+            <h2 data-i18n="workflow.title">Um pipeline único em quatro etapas</h2>
+            <p data-i18n="workflow.lead">
+              Da coleta inicial à exportação final, cada artigo permanece rastreável, auditável e armazenado no seu ambiente local.
+            </p>
+          </div>
+
+          <div class="pipeline-grid">
+            <article class="step-card">
+              <span class="step-num">01</span>
+              <h3 data-i18n="workflow.s1Title">Descobrir & Importar</h3>
+              <p data-i18n="workflow.s1Desc">
+                Pesquise em múltiplos agregadores acadêmicos, execute snowballing bidirecional ou importe planilhas CSV, Google Sheets e lotes de PDFs.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num">02</span>
+              <h3 data-i18n="workflow.s2Title">Baixar & Converter (.MD)</h3>
+              <p data-i18n="workflow.s2Desc">
+                Resolva PDFs Open Access e converta localmente (0 tokens) para Markdown estruturado com tabelas GFM reparadas e fórmulas normalizadas.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num">03</span>
+              <h3 data-i18n="workflow.s3Title">Validar & Pontuar</h3>
+              <p data-i18n="workflow.s3Desc">
+                Avalie coerência científica, perguntas de pesquisa e impacto de citações com um validador unificado e score composto transparente.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num">04</span>
+              <h3 data-i18n="workflow.s4Title">Sintetizar & Exportar</h3>
+              <p data-i18n="workflow.s4Desc">
+                Extraia frameworks analíticos de artigos-base, organize quadros de síntese ou Tétrade de McLuhan e exporte em Markdown e CSV.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Features -->
+      <section id="features" class="section section-alt">
+        <div class="container">
+          <div class="section-header">
+            <div class="section-eyebrow" data-i18n="features.eyebrow">Recursos principais</div>
+            <h2 data-i18n="features.title">Projetado para rigor acadêmico e previsibilidade de custo</h2>
+            <p data-i18n="features.lead">
+              Recursos atualizados da arquitetura local-first do Papyr, com controle granular sobre quando e qual modelo de IA é acionado.
+            </p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f1Title">IA Multi-Provedor e Controle de Custos</h3>
+              <p data-i18n="features.f1Desc">
+                Use Gemini (Flash-Lite padrão), OpenAI GPT (Luna), Anthropic Claude (Haiku), Vertex AI, Ollama/LM Studio com detecção automática ou modo Sem IA (0 tokens). Modelos caros exibem aviso explícito antes da seleção.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="16" y1="13" x2="8" y2="13" />
+                  <line x1="16" y1="17" x2="8" y2="17" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f2Title">PDF → Markdown 100% Local-First</h3>
+              <p data-i18n="features.f2Desc">
+                Conversão nativa em Node.js sem chamadas automáticas à IA, reparo de tabelas GFM, validação real de fórmulas com KaTeX, suporte opcional ao IBM Docling (127.0.0.1:5001), refinamento opt-in por página e editor .md inline.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f3Title">Descoberta & Snowballing</h3>
+              <p data-i18n="features.f3Desc">
+                Integre buscas em 5+ agregadores científicos, deduplicação assistida e expansão de referências e citações para não perder trabalhos seminais.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 11l3 3L22 4" />
+                  <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f4Title">Validação Unificada & Score</h3>
+              <p data-i18n="features.f4Desc">
+                Aplique critérios de inclusão/exclusão, analise coerência científica e combine métricas em um score composto transparente para priorizar leituras.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" />
+                  <rect x="14" y="3" width="7" height="7" />
+                  <rect x="14" y="14" width="7" height="7" />
+                  <rect x="3" y="14" width="7" height="7" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f5Title">Estúdio de Síntese</h3>
+              <p data-i18n="features.f5Desc">
+                Construa matrizes comparativas, quadros temáticos e sínteses estruturadas a partir dos textos completos em Markdown, prontas para exportação.
+              </p>
+            </article>
+
+            <article class="feature-card">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="2" y1="12" x2="22" y2="12" />
+                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                </svg>
+              </div>
+              <h3 data-i18n="features.f6Title">Interface Bilíngue & Responsiva</h3>
+              <p data-i18n="features.f6Desc">
+                Alterne entre Português (PT-BR) e Inglês (EN) a qualquer momento, com onboarding guiado para configurar o provedor desejado em segundos.
+              </p>
+            </article>
+          </div>
+
+          <div class="providers-strip">
+            <span class="providers-label" data-i18n="features.providersLabel">Provedores suportados:</span>
+            <span class="provider-chip">Google Gemini</span>
+            <span class="provider-chip">Vertex AI</span>
+            <span class="provider-chip">OpenAI GPT</span>
+            <span class="provider-chip">Anthropic Claude</span>
+            <span class="provider-chip">Ollama</span>
+            <span class="provider-chip">LM Studio</span>
+            <span class="provider-chip" data-i18n="features.providerNoAi">Sem IA (0 tokens)</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Installation -->
+      <section id="install" class="section">
+        <div class="container">
+          <div class="section-header">
+            <div class="section-eyebrow" data-i18n="install.eyebrow">Início rápido</div>
+            <h2 data-i18n="install.title">Execute localmente em menos de dois minutos</h2>
+            <p data-i18n="install.lead">
+              Esta página no GitHub Pages apresenta o projeto. Para usar o Papyr, clone o repositório e inicie o servidor local — sem contas obrigatórias.
+            </p>
+          </div>
+
+          <div class="install-wrap">
+            <div class="prereq-bar">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="#1D4ED8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="16" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12.01" y2="8" />
+              </svg>
+              <span data-i18n="install.prereq">
+                Pré-requisito: Node.js v22.18 ou superior (o backend TypeScript executa nativamente via node server.ts).
+              </span>
+            </div>
+
+            <div class="code-card">
+              <div class="code-head">
+                <span data-i18n="install.codeLabel">terminal</span>
+                <button type="button" class="copy-btn" data-copy-target="cmd-quickstart">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="install.copy">Copiar</span>
+                </button>
+              </div>
+              <pre><code id="cmd-quickstart">git clone https://github.com/drayonrichard/Papyr.git
+cd Papyr
+npm install
+npm run dev</code></pre>
+            </div>
+
+            <details class="optional-details">
+              <summary data-i18n="install.doclingSummary">
+                Opcional: ativar IBM Docling local para PDFs com tabelas ou fórmulas muito complexas
+              </summary>
+              <div class="optional-body">
+                <p data-i18n="install.doclingDesc">
+                  O Papyr detecta automaticamente uma instância local do docling-serve em 127.0.0.1:5001 (restrita a loopback) na tela de Configurações, mantendo o fluxo 100% privado.
+                </p>
+                <div class="code-card">
+                  <div class="code-head">
+                    <span data-i18n="install.doclingLabel">opcional · docling-serve</span>
+                    <button type="button" class="copy-btn" data-copy-target="cmd-docling">
+                      <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                      <span data-i18n="install.copy">Copiar</span>
+                    </button>
+                  </div>
+                  <pre><code id="cmd-docling">docker run --rm -p 127.0.0.1:5001:5001 ghcr.io/docling-project/docling-serve:latest</code></pre>
+                </div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- Privacy & Security -->
+      <section id="privacy" class="section section-alt">
+        <div class="container">
+          <div class="section-header">
+            <div class="section-eyebrow" data-i18n="privacy.eyebrow">Privacidade & Segurança</div>
+            <h2 data-i18n="privacy.title">Seus artigos e chaves nunca saem da sua máquina sem permissão</h2>
+            <p data-i18n="privacy.lead">
+              Construído para pesquisadores que trabalham com dados sensíveis, revisões em andamento e chaves de API próprias.
+            </p>
+          </div>
+
+          <div class="security-grid">
+            <div class="security-item">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4" />
+                </svg>
+              </div>
+              <div>
+                <h3 data-i18n="privacy.p1Title">Credenciais com permissão 0600</h3>
+                <p data-i18n="privacy.p1Desc">
+                  As chaves de API ficam armazenadas em cofre local restrito ao seu usuário e nunca são enviadas ao repositório ou a terceiros.
+                </p>
+              </div>
+            </div>
+
+            <div class="security-item">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <ellipse cx="12" cy="5" rx="9" ry="3" />
+                  <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" />
+                  <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+                </svg>
+              </div>
+              <div>
+                <h3 data-i18n="privacy.p2Title">Banco de dados no navegador</h3>
+                <p data-i18n="privacy.p2Desc">
+                  Artigos, textos em Markdown, notas e validações ficam persistidos em IndexedDB com backup e restauração sob demanda.
+                </p>
+              </div>
+            </div>
+
+            <div class="security-item">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+              </div>
+              <div>
+                <h3 data-i18n="privacy.p3Title">Servidor restrito a loopback</h3>
+                <p data-i18n="privacy.p3Desc">
+                  O backend Express aceita conexões apenas em 127.0.0.1 e protege rotas críticas com tokens de sessão HMAC locais e rate limit.
+                </p>
+              </div>
+            </div>
+
+            <div class="security-item">
+              <div class="feature-icon" aria-hidden="true">
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                  <line x1="1" y1="1" x2="23" y2="23" />
+                </svg>
+              </div>
+              <div>
+                <h3 data-i18n="privacy.p4Title">Zero telemetria</h3>
+                <p data-i18n="privacy.p4Desc">
+                  Nenhum rastreador, script de analytics ou envio silencioso de uso. No modo Sem IA, nenhuma requisição a provedores de LLM é realizada.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Citation -->
+      <section id="cite" class="section">
+        <div class="container">
+          <div class="section-header">
+            <div class="section-eyebrow" data-i18n="cite.eyebrow">Citação acadêmica</div>
+            <h2 data-i18n="cite.title">Como citar o Papyr</h2>
+            <p data-i18n="cite.lead">
+              Se você utilizar o Papyr em sua revisão sistemática, dissertação ou artigo científico, cite o software usando os metadados abaixo.
+            </p>
+          </div>
+
+          <div class="cite-wrap">
+            <div class="cite-tabs" role="tablist" aria-label="Formato de citação">
+              <button type="button" class="cite-tab" role="tab" aria-selected="true" data-cite-tab="bibtex">BibTeX</button>
+              <button type="button" class="cite-tab" role="tab" aria-selected="false" data-cite-tab="apa">APA</button>
+            </div>
+
+            <div class="code-card" role="tabpanel" data-cite-panel="bibtex">
+              <div class="code-head">
+                <span>papyr.bib</span>
+                <button type="button" class="copy-btn" data-copy-target="cite-bibtex">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="install.copy">Copiar</span>
+                </button>
+              </div>
+              <pre><code id="cite-bibtex">@software{silva_2026_papyr,
+  author       = {Silva, Drayon R. M. D.},
+  title        = {{Papyr: End-to-End Platform for Systematic Literature Reviews,
+                   PDF-to-Markdown Conversion, and AI Scientific Synthesis}},
+  year         = {2026},
+  month        = dec,
+  version      = {1.0.0},
+  license      = {AGPL-3.0-or-later},
+  url          = {https://drayonrichard.github.io/Papyr/}
+}</code></pre>
+            </div>
+
+            <div class="code-card hidden" role="tabpanel" data-cite-panel="apa">
+              <div class="code-head">
+                <span>APA 7th</span>
+                <button type="button" class="copy-btn" data-copy-target="cite-apa">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span data-i18n="install.copy">Copiar</span>
+                </button>
+              </div>
+              <pre><code id="cite-apa">Silva, D. R. M. D. (2026). Papyr: End-to-End Platform for Systematic Literature Reviews,
+PDF-to-Markdown Conversion, and AI Scientific Synthesis (Version 1.0.0) [Computer software].
+https://github.com/drayonrichard/Papyr</code></pre>
+            </div>
+
+            <p class="cite-meta">
+              <span data-i18n="cite.metaPrefix">Autor: Drayon R. M. D. Silva · Versão 1.0.0 · Licença AGPL-3.0-or-later ·</span>
+              <a href="https://orcid.org/0009-0008-0096-7576" target="_blank" rel="noopener noreferrer">ORCID</a> ·
+              <a href="https://github.com/drayonrichard/Papyr/blob/main/CITATION.cff" target="_blank" rel="noopener noreferrer" data-i18n="cite.metaCff">
+                Metadados completos (CITATION.cff)
+              </a>
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <p data-i18n="footer.copy">Papyr · Drayon R. M. D. Silva · Licença AGPL-3.0-or-later</p>
+        <div class="footer-links">
+          <a href="https://github.com/drayonrichard/Papyr" target="_blank" rel="noopener noreferrer" data-i18n="footer.repo">Repositório</a>
+          <a href="https://github.com/drayonrichard/Papyr/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">Issues</a>
+          <a href="https://github.com/drayonrichard/Papyr/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.readmeEn">README (EN)</a>
+          <a href="https://github.com/drayonrichard/Papyr/blob/main/README.pt-BR.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.readmePt">README (PT-BR)</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

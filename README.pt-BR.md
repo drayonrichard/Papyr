@@ -4,7 +4,7 @@
 
 🌐 **Idioma / Language:** **[English](./README.md)** · **[Português (PT-BR)](./README.pt-BR.md)**
 
-**Repositório:** [https://github.com/drayonrichard/Papyr](https://github.com/drayonrichard/Papyr) · **Autor:** Drayon R. M. D. Silva
+**Website:** [https://drayonrichard.github.io/Papyr/](https://drayonrichard.github.io/Papyr/) · **Repository:** [https://github.com/drayonrichard/Papyr](https://github.com/drayonrichard/Papyr) · **Author:** Drayon R. M. D. Silva
 
 ---
 
