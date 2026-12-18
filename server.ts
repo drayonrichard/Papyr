@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 import * as cheerio from 'cheerio';
 import {
   assemblePageMarkdowns,
-  assertSafePublicUrl,
   computeMarkdownStructureStats,
   downloadRawArticle,
   extractConclusionFromPdfBuffer,
@@ -24,6 +23,12 @@ import {
   slicePdfPages,
   stripAllMarkdownLinks,
 } from './server/scraper.ts';
+import {
+  assertSafePublicUrl,
+  MAX_DOI_LENGTH,
+  ssrfSafeFetch,
+  validatePublicUrlSyntax,
+} from './server/ssrfGuard.ts';
 import {
   convertPdfToMarkdownWithGemini,
   convertSinglePdfPageToMarkdownWithGemini,
@@ -718,9 +723,8 @@ async function fetchGooglePublicText(initialUrl: string): Promise<{
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 16000);
     try {
-      const res = await fetch(currentUrl, {
+      const res = await ssrfSafeFetch(parsedUrl, {
         method: 'GET',
-        redirect: 'manual',
         signal: controller.signal,
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; Papyr/1.0; +https://github.com/drayonrichard/Papyr)',
@@ -733,7 +737,7 @@ async function fetchGooglePublicText(initialUrl: string): Promise<{
         if (!location) {
           throw new Error(`Redirecionamento sem destino (HTTP ${res.status}).`);
         }
-        currentUrl = new URL(location, currentUrl).toString();
+        currentUrl = new URL(location, parsedUrl).toString();
         continue;
       }
 
@@ -910,15 +914,60 @@ app.get('/api/sheets/public/values', async (req, res) => {
 // 1. Scrape article conclusion (Direct HTML/PDF -> OpenAlex OA -> arXiv)
 app.post('/api/articles/scrape', async (req, res) => {
   try {
-    const title = String(req.body?.title || '').trim();
-    const doi = String(req.body?.doi || '').trim();
-    const url = String(req.body?.url || '').trim();
+    const rawTitle = req.body?.title;
+    const rawDoi = req.body?.doi;
+    const rawUrl = req.body?.url;
+
+    const isOptionalString = (v: unknown): v is string | undefined | null =>
+      v === undefined || v === null || typeof v === 'string';
+
+    if (!isOptionalString(rawTitle) || !isOptionalString(rawDoi) || !isOptionalString(rawUrl)) {
+      return res.status(400).json({ error: 'Os campos title, doi e url devem ser strings.' });
+    }
+
+    const title = (rawTitle || '').trim();
+    const doi = (rawDoi || '').trim();
+    const url = (rawUrl || '').trim();
 
     if (!title && !doi && !url) {
       return res.status(400).json({ error: 'Informe ao menos título, DOI ou URL do artigo.' });
     }
 
-    const result = await scrapeArticleConclusion({ title, doi, url });
+    if (title.length > 1000) {
+      return res.status(400).json({ error: 'O título excede o limite de 1000 caracteres.' });
+    }
+    if (doi.length > MAX_DOI_LENGTH) {
+      return res.status(400).json({ error: `O DOI excede o limite de ${MAX_DOI_LENGTH} caracteres.` });
+    }
+    if (url.length > 2048) {
+      return res.status(400).json({ error: 'A URL excede o limite de 2048 caracteres.' });
+    }
+
+    let safeUrlInput = '';
+    let urlRejection = '';
+    if (url) {
+      try {
+        validatePublicUrlSyntax(url);
+        safeUrlInput = url;
+      } catch (validationErr) {
+        urlRejection =
+          validationErr instanceof Error
+            ? validationErr.message
+            : 'URL inválida ou bloqueada por segurança.';
+      }
+    }
+
+    // Blocked/invalid URL as the only identifier -> 400. Otherwise, fall back to DOI/title.
+    if (!safeUrlInput && !title && !doi) {
+      return res.status(400).json({
+        error: urlRejection || 'Informe ao menos título, DOI ou URL válida do artigo.',
+      });
+    }
+
+    const result = await scrapeArticleConclusion({ title, doi, url: safeUrlInput });
+    if (urlRejection && /^[a-z][a-z0-9+.-]*:/i.test(url)) {
+      result.note = `URL ignorada (${urlRejection}) ${result.note}`.trim();
+    }
     return res.json(result);
   } catch (err) {
     console.error('Scrape error:', err);

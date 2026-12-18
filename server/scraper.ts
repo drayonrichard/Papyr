@@ -1,10 +1,17 @@
-import dns from 'node:dns/promises';
-import net from 'node:net';
 import * as cheerio from 'cheerio';
 import { convert as convertPdfToMarkdownCore, MAX_FILE_SIZE as PDF2MD_MAX_FILE_SIZE } from '@pdf2md/core';
 import { convertPdfWithLocalDocling } from './doclingClient.ts';
 import { postProcessScientificMarkdown } from './markdownPostProcess.ts';
 import { injectGridlessTables, type NativeTextItem } from './nativeTables.ts';
+import {
+  assertSafePublicUrl,
+  buildDoiUrl,
+  normalizeDoi,
+  ssrfSafeFetch,
+  type SsrfFetchResponse,
+} from './ssrfGuard.ts';
+
+export { assertSafePublicUrl };
 
 let nativeTableRebuildEnabled = true;
 /** Test hook: turns the gridless table rebuild off/on to compare against the plain @pdf2md/core output. */
@@ -39,99 +46,16 @@ const SCHOLARLY_RETRY_USER_AGENT =
 const BROWSER_RETRY_USER_AGENT =
   'Mozilla/5.0 (compatible; Papyr-AcademicBot/1.0; +https://github.com/drayonrichard/Papyr)';
 
-function isPrivateOrReservedIPv4(ip: string): boolean {
-  const parts = ip.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
-}
-
-function isPrivateOrReservedIPv6(ip: string): boolean {
-  const normalized = ip.toLowerCase();
-  if (normalized === '::1' || normalized === '::') return true;
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true;
-  if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) {
-    return true;
-  }
-  if (normalized.startsWith('::ffff:')) {
-    const v4 = normalized.slice(7);
-    if (net.isIPv4(v4)) return isPrivateOrReservedIPv4(v4);
-  }
-  return false;
-}
-
-export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error('URL inválida.');
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Apenas URLs http ou https são permitidas.');
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    !host ||
-    host === 'localhost' ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    host === 'metadata.google.internal'
-  ) {
-    throw new Error('Endereço de destino não permitido.');
-  }
-
-  if (net.isIPv4(host)) {
-    if (isPrivateOrReservedIPv4(host)) {
-      throw new Error('Endereço IP privado ou reservado bloqueado.');
-    }
-    return parsed;
-  }
-
-  if (net.isIPv6(host)) {
-    if (isPrivateOrReservedIPv6(host)) {
-      throw new Error('Endereço IPv6 privado ou reservado bloqueado.');
-    }
-    return parsed;
-  }
-
-  const records = await dns.lookup(host, { all: true });
-  if (!records.length) {
-    throw new Error('Não foi possível resolver o domínio.');
-  }
-
-  for (const record of records) {
-    if (
-      (record.family === 4 && isPrivateOrReservedIPv4(record.address)) ||
-      (record.family === 6 && isPrivateOrReservedIPv6(record.address))
-    ) {
-      throw new Error('O destino resolve para um endereço interno não permitido.');
-    }
-  }
-
-  return parsed;
-}
-
 async function safeFetchSingle(
   initialUrl: string,
   acceptHeader: string,
   customUserAgent?: string,
   timeoutMs = FETCH_TIMEOUT_MS
-): Promise<{ response: Response; finalUrl: string; buffer: Buffer; contentType: string }> {
+): Promise<{ response: SsrfFetchResponse; finalUrl: string; buffer: Buffer; contentType: string }> {
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    await assertSafePublicUrl(currentUrl);
+    const safeUrl = await assertSafePublicUrl(currentUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -145,9 +69,8 @@ async function safeFetchSingle(
         headers['User-Agent'] = customUserAgent;
       }
 
-      const response = await fetch(currentUrl, {
+      const response = await ssrfSafeFetch(safeUrl, {
         method: 'GET',
-        redirect: 'manual',
         signal: controller.signal,
         headers,
       });
@@ -157,7 +80,7 @@ async function safeFetchSingle(
         if (!location) {
           throw new Error(`Redirecionamento sem destino (HTTP ${response.status}).`);
         }
-        currentUrl = new URL(location, currentUrl).toString();
+        currentUrl = new URL(location, safeUrl).toString();
         continue;
       }
 
@@ -201,7 +124,7 @@ function isPdfBuffer(buffer: Buffer): boolean {
 }
 
 function shouldRetryWithUserAgent(
-  res: { response: Response; buffer: Buffer; contentType: string },
+  res: { response: SsrfFetchResponse; buffer: Buffer; contentType: string },
   expectPdf: boolean
 ): boolean {
   const status = res.response.status;
@@ -221,11 +144,11 @@ function shouldRetryWithUserAgent(
  * 2. Only on failure (401/403/406/429, network error, or HTML challenge when expecting PDF) retries with
  *    a clean scholarly User-Agent, and then a browser-compatible User-Agent if still blocked.
  */
-async function safeFetch(
+export async function safeFetch(
   initialUrl: string,
   acceptHeader = 'text/html,application/xhtml+xml,application/pdf,*/*;q=0.8',
   opts?: { expectPdf?: boolean }
-): Promise<{ response: Response; finalUrl: string; buffer: Buffer; contentType: string }> {
+): Promise<{ response: SsrfFetchResponse; finalUrl: string; buffer: Buffer; contentType: string }> {
   const expectPdf = Boolean(opts?.expectPdf || isDirectPdfEndpointUrl(initialUrl));
   const uaSequence: Array<string | undefined> = [
     undefined,
@@ -234,7 +157,7 @@ async function safeFetch(
   ];
 
   const timeoutMs = expectPdf ? FETCH_PDF_TIMEOUT_MS : FETCH_TIMEOUT_MS;
-  let lastResult: { response: Response; finalUrl: string; buffer: Buffer; contentType: string } | null = null;
+  let lastResult: { response: SsrfFetchResponse; finalUrl: string; buffer: Buffer; contentType: string } | null = null;
   let lastError: unknown = null;
 
   for (let i = 0; i < uaSequence.length; i++) {
@@ -248,10 +171,16 @@ async function safeFetch(
       lastError = err;
       // Do not retry SSRF / size-limit security errors
       const msg = err instanceof Error ? err.message : '';
+      const causeCode = (err as { cause?: { code?: string } } | null)?.cause?.code;
       if (
+        causeCode === 'EADDRNOTAVAIL' ||
         msg.includes('privado') ||
         msg.includes('interno') ||
         msg.includes('Protocolo') ||
+        msg.includes('Apenas URLs') ||
+        msg.includes('não permitid') ||
+        msg.includes('bloquead') ||
+        msg.includes('URL inválida') ||
         msg.includes('excede o limite')
       ) {
         throw err;
@@ -2019,15 +1948,6 @@ function titleSimilarity(a: string, b: string): number {
   return (2 * overlap) / (setA.size + setB.size);
 }
 
-function cleanDoi(doi?: string): string {
-  if (!doi) return '';
-  return doi
-    .trim()
-    .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-    .replace(/^doi:\s*/i, '')
-    .trim();
-}
-
 interface ExtractedDocPayload {
   conclusion: string;
   methodology: string;
@@ -2228,37 +2148,39 @@ export async function scrapeArticleConclusion(input: {
   doi?: string;
   url?: string;
 }): Promise<ScrapeResult> {
-  const normalizedDoi = cleanDoi(input.doi);
-  const directCandidates: string[] = [];
+  const normalizedDoi = normalizeDoi(input.doi);
+  const userUrlCandidate =
+    input.url && /^https?:\/\//i.test(input.url.trim()) ? input.url.trim() : null;
+  const doiCandidate = normalizedDoi ? buildDoiUrl(normalizedDoi) : null;
 
-  if (input.url && /^https?:\/\//i.test(input.url.trim())) {
-    directCandidates.push(input.url.trim());
-  }
-  if (normalizedDoi) {
-    const doiUrl = `https://doi.org/${normalizedDoi}`;
-    if (!directCandidates.includes(doiUrl)) {
-      directCandidates.push(doiUrl);
+  const formatDirectResult = (direct: ExtractedDocPayload): ScrapeResult => ({
+    status: 'extracted',
+    contentSource: direct.source,
+    conclusionText: direct.conclusion,
+    introductionText: direct.introduction || undefined,
+    methodologyText: direct.methodology || undefined,
+    resultsText: direct.results || undefined,
+    resumeText: direct.resume || undefined,
+    resolvedUrl: direct.resolvedUrl,
+    note:
+      direct.source === 'direct_pdf'
+        ? 'Structured sections (Introduction, Methodology, Results, Conclusion) extracted directly from linked PDF.'
+        : 'Structured sections extracted directly from the article HTML page.',
+  });
+
+  // Layer 1a: Direct user-supplied URL attempt (validated by SSRF guard + pinned socket lookup)
+  if (userUrlCandidate) {
+    const direct = await tryFetchAndExtract(userUrlCandidate, 'direct_html');
+    if (direct) {
+      return formatDirectResult(direct);
     }
   }
 
-  // Layer 1: Direct URL / DOI attempt
-  for (const url of directCandidates) {
-    const direct = await tryFetchAndExtract(url, 'direct_html');
+  // Layer 1b: Canonical DOI attempt (constant host https://doi.org/ with validated DOI path)
+  if (doiCandidate && doiCandidate !== userUrlCandidate) {
+    const direct = await tryFetchAndExtract(doiCandidate, 'direct_html');
     if (direct) {
-      return {
-        status: 'extracted',
-        contentSource: direct.source,
-        conclusionText: direct.conclusion,
-        introductionText: direct.introduction || undefined,
-        methodologyText: direct.methodology || undefined,
-        resultsText: direct.results || undefined,
-        resumeText: direct.resume || undefined,
-        resolvedUrl: direct.resolvedUrl,
-        note:
-          direct.source === 'direct_pdf'
-            ? 'Structured sections (Introduction, Methodology, Results, Conclusion) extracted directly from linked PDF.'
-            : 'Structured sections extracted directly from the article HTML page.',
-      };
+      return formatDirectResult(direct);
     }
   }
 
@@ -2417,7 +2339,7 @@ export function verifyPdfMatchesArticle(input: {
   reason: string;
 } {
   const expectedTitle = (input.expectedTitle || '').trim();
-  const expectedDoi = cleanDoi(input.expectedDoi).toLowerCase();
+  const expectedDoi = normalizeDoi(input.expectedDoi).toLowerCase();
   const pageOneHeaderRegion = (input.firstPagesText || '').slice(0, 1600).toLowerCase();
   const urlLower = (input.finalUrl || '').toLowerCase();
 
@@ -2536,7 +2458,7 @@ export function deriveDirectPdfUrls(rawUrl?: string, doi?: string): string[] {
     }
   };
 
-  const normalizedDoi = cleanDoi(doi);
+  const normalizedDoi = normalizeDoi(doi);
   if (normalizedDoi) {
     const arxivDoiMatch = normalizedDoi.match(/^10\.48550\/arxiv\.([a-z0-9.\-/]+)$/i);
     if (arxivDoiMatch?.[1]) {
@@ -3055,7 +2977,7 @@ export async function downloadRawArticle(input: {
   url?: string;
   resolvedUrl?: string;
 }): Promise<RawDownloadResult> {
-  const normalizedDoi = cleanDoi(input.doi);
+  const normalizedDoi = normalizeDoi(input.doi);
   const directPdfCandidates: string[] = [];
   const landingCandidates: string[] = [];
   const rejectedMismatches: Array<{ url: string; reason: string }> = [];
@@ -3090,7 +3012,10 @@ export async function downloadRawArticle(input: {
     }
   }
   if (normalizedDoi) {
-    pushUnique(landingCandidates, `https://doi.org/${normalizedDoi}`);
+    const doiUrl = buildDoiUrl(normalizedDoi);
+    if (doiUrl) {
+      pushUnique(landingCandidates, doiUrl);
+    }
   }
 
   // Secondary fallback: resolvedUrl (e.g. OA PDF link from Discovery, such as .../document)

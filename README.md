@@ -91,6 +91,10 @@ ACADEMIC_API_EMAIL=your_email@domain.com
 OPENALEX_API_KEY=
 SEMANTIC_SCHOLAR_API_KEY=
 CORE_API_KEY=
+
+# Advanced: allow article URLs on non-standard ports (default: false = only 80/443).
+# Private/loopback IPs stay blocked even when true.
+# PAPYR_ALLOW_NONSTANDARD_PORTS=false
 ```
 
 > **Tip:** You can start the server before setting `GEMINI_API_KEY`. The initial setup screen in Papyr dynamically reloads `.env` when you click **"Verify & Unlock Gemini"** without requiring a terminal restart, or lets you continue in **0-Token Local Mode** for discovery and PDF downloading.
@@ -115,6 +119,18 @@ Papyr converts PDFs with a built-in Node.js extractor. It keeps the text and, si
 **Regenerating the lock.** `node scripts/generateDoclingLock.ts` writes the hashed lock for the platform and Python you run it on.
 
 **Manual / advanced.** If you already run `docling-serve` yourself, expand *Advanced* in the same card, enter its address (only `localhost` / `127.0.0.1` are accepted) and save.
+
+### Advanced: outbound port lock (anti-SSRF)
+
+By default, outbound article scraping and PDF downloads only accept standard HTTP/HTTPS ports (**80** and **443**) to reduce SSRF exposure against internal services. If you need to fetch papers from an institutional repository running on a custom port (for example `:8080`), you will see an error like:
+
+> `Porta :8080 bloqueada por segurança. Usuários avançados podem liberar com PAPYR_ALLOW_NONSTANDARD_PORTS=true no .env.`
+
+- **What it does:** allows non-standard ports (1–65535) on **public** hosts during article scraping and downloads.
+- **Default:** `false` (port lock active).
+- **How to enable:** set `PAPYR_ALLOW_NONSTANDARD_PORTS=true` in `.env` and restart the server (`npm run dev`).
+- **What stays blocked:** private networks, loopback (`127.0.0.1`, `::1`), link-local / cloud metadata (`169.254.169.254`), `localhost`, and `*.internal` remain strictly blocked even when enabled.
+- **Why there is no UI toggle:** intentionally restricted to server-side `.env` configuration so no web request can disable the lock. Only enable this when you trust the URLs being scraped.
 
 ---
 
@@ -159,7 +175,7 @@ Papyr converts PDFs with a built-in Node.js extractor. It keeps the text and, si
 - **Security by Default:**
   - All private API keys (`GEMINI_API_KEY`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`) are read strictly on the server via `.env` and never exposed to the browser.
   - All `/api/*` endpoints enforce same-origin checks, custom headers, and ephemeral in-memory HMAC session tokens.
-  - Anti-SSRF protection on all outbound downloads and CSV formula-injection neutralization on exports.
+  - Anti-SSRF protection on all outbound downloads: every resolved IP is validated at connection time (DNS-rebinding safe), redirects are re-validated, and only ports 80/443 are allowed by default (see `PAPYR_ALLOW_NONSTANDARD_PORTS`). CSV formula-injection neutralization on exports.
 
 ---
 
@@ -195,7 +211,7 @@ npm install
 cp .env.example .env
 ```
 
-Edite o arquivo `.env` definindo `GEMINI_API_KEY=sua_chave` (e opcionalmente `ACADEMIC_API_EMAIL`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `OPENALEX_API_KEY`) e inicie o servidor na porta **15547**:
+Edite o arquivo `.env` definindo `GEMINI_API_KEY=sua_chave` (e opcionalmente `ACADEMIC_API_EMAIL`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`, `OPENALEX_API_KEY`; para liberar portas não padrão na raspagem, veja `PAPYR_ALLOW_NONSTANDARD_PORTS` em [Advanced: outbound port lock (anti-SSRF)](#advanced-outbound-port-lock-anti-ssrf)) e inicie o servidor na porta **15547**:
 
 ```bash
 npm run dev
