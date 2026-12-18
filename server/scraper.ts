@@ -131,7 +131,7 @@ async function safeFetchSingle(
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    await assertSafePublicUrl(currentUrl);
+    const safeUrl = await assertSafePublicUrl(currentUrl);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -145,7 +145,7 @@ async function safeFetchSingle(
         headers['User-Agent'] = customUserAgent;
       }
 
-      const response = await fetch(currentUrl, {
+      const response = await fetch(safeUrl.toString(), {
         method: 'GET',
         redirect: 'manual',
         signal: controller.signal,
@@ -157,7 +157,7 @@ async function safeFetchSingle(
         if (!location) {
           throw new Error(`Redirecionamento sem destino (HTTP ${response.status}).`);
         }
-        currentUrl = new URL(location, currentUrl).toString();
+        currentUrl = new URL(location, safeUrl).toString();
         continue;
       }
 
