@@ -90,6 +90,10 @@ ACADEMIC_API_EMAIL=seu_email@dominio.com
 OPENALEX_API_KEY=
 SEMANTIC_SCHOLAR_API_KEY=
 CORE_API_KEY=
+
+# Avançado: libera URLs de artigos em portas não padrão (padrão: false = apenas 80/443).
+# IPs privados/loopback continuam bloqueados mesmo com true.
+# PAPYR_ALLOW_NONSTANDARD_PORTS=false
 ```
 
 > **Dica:** Você pode iniciar o servidor antes de preencher a `GEMINI_API_KEY`. A tela de configuração inicial do Papyr recarrega o `.env` dinamicamente ao clicar em **"Verificar & Liberar Gemini"**, sem reiniciar o terminal, ou permite continuar em **Modo Local (0 tokens)** para descoberta e download de PDFs.
@@ -114,6 +118,18 @@ O Papyr converte PDFs com um extrator Node.js embutido. Ele preserva o texto e, 
 **Regenerar o arquivo de hashes.** `node scripts/generateDoclingLock.ts` grava o arquivo de hashes para a plataforma e o Python em que você o executar.
 
 **Manual / avançado.** Se você já executa o `docling-serve` por conta própria, expanda **Avançado** no mesmo cartão, informe o endereço dele (só `localhost` / `127.0.0.1` são aceitos) e salve.
+
+### Avançado: trava de portas de saída (anti-SSRF)
+
+Por padrão, a raspagem e o download de artigos aceitam apenas as portas HTTP/HTTPS padrão (**80** e **443**) para reduzir o risco de SSRF contra serviços internos. Se você precisar baixar artigos de um repositório institucional em uma porta alternativa (por exemplo `:8080`), verá uma mensagem como:
+
+> `Porta :8080 bloqueada por segurança. Usuários avançados podem liberar com PAPYR_ALLOW_NONSTANDARD_PORTS=true no .env.`
+
+- **O que faz:** libera portas não padrão (1–65535) em hosts **públicos** na raspagem e nos downloads de artigos.
+- **Padrão:** `false` (trava ativa).
+- **Como ativar:** defina `PAPYR_ALLOW_NONSTANDARD_PORTS=true` no `.env` e reinicie o servidor (`npm run dev`).
+- **O que NÃO libera:** IPs privados, loopback (`127.0.0.1`, `::1`), link-local / metadados de nuvem (`169.254.169.254`), `localhost` e `*.internal` continuam bloqueados mesmo com a trava desligada.
+- **Por que não há opção na interface:** de propósito, para que nenhuma requisição web consiga desligar a proteção. Ative apenas se confiar nas URLs que serão raspadas.
 
 ---
 
@@ -158,7 +174,7 @@ O Papyr converte PDFs com um extrator Node.js embutido. Ele preserva o texto e, 
 - **Segurança por Padrão:**
   - Todas as chaves de API privadas (`GEMINI_API_KEY`, `OPENALEX_API_KEY`, `SEMANTIC_SCHOLAR_API_KEY`, `CORE_API_KEY`) são lidas estritamente no servidor, via `.env`, e nunca são expostas ao navegador.
   - Todos os endpoints `/api/*` exigem verificação de mesma origem (*same-origin*), cabeçalhos customizados e tokens de sessão HMAC efêmeros em memória.
-  - Proteção anti-SSRF em todos os downloads externos e neutralização de injeção de fórmulas nas exportações CSV.
+  - Proteção anti-SSRF em todos os downloads externos: cada IP resolvido é validado no momento da conexão (proteção contra DNS rebinding), redirecionamentos são revalidados e apenas portas 80/443 são aceitas por padrão (veja `PAPYR_ALLOW_NONSTANDARD_PORTS`). Neutralização de injeção de fórmulas nas exportações CSV.
 
 ---
 
