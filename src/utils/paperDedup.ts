@@ -2,7 +2,7 @@ import type {
   DiscoveredPaper,
   SearchProviderId,
   SearchSortMode,
-} from '../types';
+} from '../types.ts';
 
 /**
  * Deterministic provider priority order used before first-occurrence deduplication.
@@ -29,24 +29,39 @@ const PROVIDER_RANK: Record<SearchProviderId, number> = {
   arxiv: 6,
 };
 
-function decodeCommonEntities(text: string): string {
-  return text
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&nbsp;/gi, ' ');
+const HTML_ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+  '&lt;': '<',
+  '&gt;': '>',
+  '&nbsp;': ' ',
+};
+
+export function decodeCommonEntities(text: string): string {
+  return text.replace(/&(?:amp|quot|#39|apos|lt|gt|nbsp);/gi, (match) => {
+    return HTML_ENTITY_MAP[match.toLowerCase()] ?? match;
+  });
 }
 
 export function cleanDoiValue(raw?: string | null): string {
   if (!raw) return '';
-  return String(raw)
+  const stripped = String(raw)
+    .slice(0, 2048)
     .trim()
     .replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '')
-    .replace(/^doi:\s*/i, '')
-    .replace(/[\s.;,]+$/, '')
-    .trim();
+    .replace(/^doi:[ \t]*/i, '');
+  let end = stripped.length;
+  while (end > 0) {
+    const ch = stripped[end - 1];
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '.' || ch === ';' || ch === ',') {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return stripped.slice(0, end).trim();
 }
 
 export function canonicalDoiKey(doi?: string | null): string {

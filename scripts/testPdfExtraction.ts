@@ -56,10 +56,11 @@ async function runUnitTests() {
 
   // 1b. Universal HAL institutional portals -> /document (exact user case: hal.sorbonne-universite.fr/hal-05841227v1)
   const halSorbonne = deriveDirectPdfUrls('https://hal.sorbonne-universite.fr/hal-05841227v1');
+  const halSorbonneSet = new Set(halSorbonne);
   assert.ok(
-    halSorbonne.includes('https://hal.sorbonne-universite.fr/hal-05841227v1/document') &&
-      halSorbonne.includes('https://hal.sorbonne-universite.fr/hal-05841227/document') &&
-      halSorbonne.includes('https://hal.science/hal-05841227v1/document'),
+    halSorbonneSet.has('https://hal.sorbonne-universite.fr/hal-05841227v1/document') &&
+      halSorbonneSet.has('https://hal.sorbonne-universite.fr/hal-05841227/document') &&
+      halSorbonneSet.has('https://hal.science/hal-05841227v1/document'),
     `HAL Sorbonne deveria derivar /document (obtido: ${JSON.stringify(halSorbonne)})`
   );
   assert.equal(
@@ -100,8 +101,9 @@ async function runUnitTests() {
     sampleHtmlWithUnrelatedSidebar,
     'https://arxiv.org/abs/2602.08689'
   );
-  assert.ok(discovered.includes('https://arxiv.org/pdf/2602.08689.pdf'));
-  assert.ok(!discovered.some((u) => u.includes('proceedings.neurips.cc')));
+  const discoveredSet = new Set(discovered);
+  assert.ok(discoveredSet.has('https://arxiv.org/pdf/2602.08689.pdf'));
+  assert.ok(!discovered.some((u) => new URL(u).hostname === 'proceedings.neurips.cc'));
 
   // 3. Page-1 Title Block extraction stops strictly before Abstract
   const sameDomainWrongPaper = [
@@ -180,9 +182,10 @@ async function runUnitTests() {
     !/<https?:\/\//i.test(stripped.markdown),
     `Não deveria restar nenhum autolink <https://...>:\n${stripped.markdown}`
   );
+  const strippedLines = new Set(stripped.markdown.split('\n'));
   assert.ok(
     stripped.markdown.includes('automated software testing [67, 103], and agile') &&
-      stripped.markdown.includes('https://github.com/example/llm-se') &&
+      strippedLines.has('Repository: https://github.com/example/llm-se and https://arxiv.org/abs/2501.00001.') &&
       stripped.markdown.includes('Section 3') &&
       stripped.markdown.includes('Benchmark') &&
       stripped.markdown.includes('![Architecture diagram](diagram.png)'),

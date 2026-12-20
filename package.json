@@ -16,13 +16,15 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "npm run lint && npm run test:ssrf && npm run test:security && npm run test:pdf && npm run test:tables && npm run test:reader && npm run test:docling",
+    "test": "npm run lint && npm run test:ssrf && npm run test:security && npm run test:pdf && npm run test:tables && npm run test:math && npm run test:reader && npm run test:docling && npm run test:regression",
     "test:ssrf": "node scripts/testSsrfGuard.ts",
     "test:security": "node scripts/testSecurityAndCredentials.ts",
     "test:pdf": "node scripts/testPdfExtraction.ts",
     "test:tables": "node scripts/testNativeTables.ts",
+    "test:math": "node scripts/testNativeMath.ts",
     "test:reader": "node scripts/testReaderUtils.ts",
-    "test:docling": "node scripts/testDoclingManager.ts"
+    "test:docling": "node scripts/testDoclingManager.ts",
+    "test:regression": "node scripts/testFunctionalRegression.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -30,6 +32,7 @@
     "cheerio": "^1.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
     "katex": "^0.19.1",
     "lucide-react": "^0.546.0",
     "multer": "^2.5.0",

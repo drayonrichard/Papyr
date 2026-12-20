@@ -150,8 +150,12 @@ function getCoreApiKey(): string {
   return getCredential('CORE_API_KEY');
 }
 
+const PROCESS_KEY_CACHE_SALT = crypto.randomBytes(16);
+const keyFingerprintMemo = new Map<string, string>();
+
 export function clearProviderVerificationCache(): void {
   keyVerificationCache.clear();
+  keyFingerprintMemo.clear();
 }
 
 function isLikelyPlaceholderKey(val: string): boolean {
@@ -168,8 +172,16 @@ function isLikelyPlaceholderKey(val: string): boolean {
   );
 }
 
-function hashSecret(val: string): string {
-  return crypto.createHash('sha256').update(val).digest('hex').slice(0, 16);
+function fingerprintProviderKey(val: string): string {
+  if (!val) return 'empty';
+  const memoized = keyFingerprintMemo.get(val);
+  if (memoized) return memoized;
+  const derived = crypto.scryptSync(val, PROCESS_KEY_CACHE_SALT, 16).toString('hex');
+  if (keyFingerprintMemo.size >= 12) {
+    keyFingerprintMemo.clear();
+  }
+  keyFingerprintMemo.set(val, derived);
+  return derived;
 }
 
 function getRawKeyForProvider(provider: VerifiableProviderId): string {
@@ -181,7 +193,7 @@ function getRawKeyForProvider(provider: VerifiableProviderId): string {
 function markProviderKeyInvalid(provider: VerifiableProviderId, httpStatus: number, message: string): void {
   const raw = getRawKeyForProvider(provider);
   keyVerificationCache.set(provider, {
-    keyHash: hashSecret(raw),
+    keyHash: fingerprintProviderKey(raw),
     valid: false,
     httpStatus,
     reason: 'invalid_key',
@@ -222,7 +234,7 @@ async function probeProviderKeyInternal(
   forceRefresh = false
 ): Promise<KeyVerificationCacheEntry> {
   const rawKey = getRawKeyForProvider(provider);
-  const keyHash = hashSecret(rawKey);
+  const keyHash = fingerprintProviderKey(rawKey);
   const envName =
     provider === 'semantic_scholar'
       ? 'SEMANTIC_SCHOLAR_API_KEY'
@@ -497,11 +509,20 @@ function reconstructOpenAlexAbstract(invertedIndex?: Record<string, number[]> | 
   return words.filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
 }
 
+function extractUrlHostname(rawUrl: string): string {
+  if (!rawUrl) return '';
+  try {
+    return new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 function matchesPublisher(paper: DiscoveredPaper, publisher: PublisherFilter): boolean {
   if (publisher === 'all') return true;
   const doi = paper.doi.toLowerCase();
   const venue = paper.venue.toLowerCase();
-  const url = paper.url.toLowerCase();
+  const host = extractUrlHostname(paper.url);
 
   const isAcm =
     doi.startsWith('10.1145/') ||
@@ -510,7 +531,8 @@ function matchesPublisher(paper: DiscoveredPaper, publisher: PublisherFilter): b
     venue.includes('fse') ||
     venue.includes('icse') ||
     venue.includes('chi ') ||
-    url.includes('dl.acm.org');
+    host === 'dl.acm.org' ||
+    host.endsWith('.acm.org');
 
   const isIeee =
     doi.startsWith('10.1109/') ||
@@ -518,7 +540,8 @@ function matchesPublisher(paper: DiscoveredPaper, publisher: PublisherFilter): b
     venue.includes('tse') ||
     venue.includes('icse') ||
     venue.includes('ase ') ||
-    url.includes('ieeexplore.ieee.org');
+    host === 'ieeexplore.ieee.org' ||
+    host.endsWith('.ieee.org');
 
   if (publisher === 'acm') return isAcm;
   if (publisher === 'ieee') return isIeee;
@@ -2682,3 +2705,5 @@ export async function enrichCitationsBatch(
 
   return Array.from(results.values());
 }
+
+export { matchesPublisher as __matchesPublisherForTests };

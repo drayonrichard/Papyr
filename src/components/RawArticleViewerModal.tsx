@@ -347,6 +347,8 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
   const sourceOriginLabel =
     markdownSource === 'local_docling'
       ? pick('IBM Docling Local (0 tokens)', 'IBM Docling Local (0 tokens)')
+      : markdownSource === 'arxiv_html'
+      ? pick('arXiv LaTeX HTML · 0 tokens', 'arXiv LaTeX HTML · 0 tokens')
       : markdownSource === 'hybrid_ai'
       ? pick(
           `Híbrido · ${aiRefinedPages.length}/${diag?.pageCount || '?'} págs via IA`,
@@ -980,6 +982,7 @@ export const RawArticleViewerModal: React.FC<RawArticleViewerModalProps> = ({
                 <MarkdownReader
                   markdown={markdownContent}
                   prefs={prefs}
+                  pdfBlob={rawRecord?.pdfBlob}
                   outline={readerOutline}
                   onOutlineChange={setReaderOutline}
                   activeHeadingId={activeHeadingId}

@@ -315,6 +315,8 @@ export const DownloadArticlesView: React.FC<DownloadArticlesViewProps> = ({
             ? 'hibrido_ia_seletivo'
             : rec.markdownSource === 'ai_multimodal'
             ? 'refinado_ia'
+            : rec.markdownSource === 'arxiv_html'
+            ? 'arxiv_html_latex'
             : rec.markdownSource === 'local_library'
             ? 'biblioteca_local'
             : 'texto_legado';

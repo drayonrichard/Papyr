@@ -169,6 +169,8 @@ export interface ManagerDeps {
   killPid: (pid: number) => void;
   /** Hashed lock file for this platform and Python version, or null when none is shipped. */
   lockFileFor?: (version: { major: number; minor: number }) => string | null;
+  /** Trusted root directory allowed for offline model imports (defaults to PAPYR_DOCLING_MODELS_ROOT or os.homedir()). */
+  allowedModelsRoot?: () => string;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -280,6 +282,27 @@ export function reasonMessage(code: DoclingReasonCode): string {
 // Weights brought from another network
 // ---------------------------------------------------------------------------------------------
 
+function ensureTrailingSep(dirPath: string): string {
+  return dirPath.endsWith(path.sep) ? dirPath : `${dirPath}${path.sep}`;
+}
+
+/**
+ * Returns the trusted root directory allowed for offline Docling model imports.
+ * Defaults to the user's home directory (`os.homedir()`); advanced users with models
+ * on another disk can set `PAPYR_DOCLING_MODELS_ROOT` in `.env`.
+ */
+export function resolveAllowedModelsRoot(overrideRoot?: string): string {
+  const fromArg = overrideRoot?.trim();
+  if (fromArg && path.isAbsolute(fromArg) && !/^(?:\\\\|\/\/)/.test(fromArg)) {
+    return path.resolve(fromArg);
+  }
+  const fromEnv = process.env.PAPYR_DOCLING_MODELS_ROOT?.trim();
+  if (fromEnv && path.isAbsolute(fromEnv) && !/^(?:\\\\|\/\/)/.test(fromEnv)) {
+    return path.resolve(fromEnv);
+  }
+  return path.resolve(os.homedir());
+}
+
 /**
  * Validates a folder produced by `python -m docling.cli.tools models download --output-dir <dir>`
  * on another machine. Pure and synchronous so the HTTP route can reject bad input up front.
@@ -287,16 +310,48 @@ export function reasonMessage(code: DoclingReasonCode): string {
 export function validateModelsSource(
   source: unknown,
   modelsDir: string,
-  homeDir: string
+  homeDir: string,
+  allowedRootDir?: string
 ): { ok: true; resolved: string } | { ok: false; detail: string } {
   const fail = (detail: string) => ({ ok: false as const, detail: `${reasonMessage('models_source_invalid')} ${detail}` });
   if (typeof source !== 'string' || !source.trim() || source.length > 500 || source.includes('\0')) {
     return fail('Informe o caminho completo da pasta.');
   }
-  if (!path.isAbsolute(source.trim())) return fail('Use o caminho completo (absoluto) da pasta.');
+  const trimmed = source.trim();
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) {
+    return fail('Caminhos de rede (UNC) não são permitidos.');
+  }
+  if (!path.isAbsolute(trimmed)) return fail('Use o caminho completo (absoluto) da pasta.');
+
+  const allowedRoot = resolveAllowedModelsRoot(allowedRootDir);
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync(allowedRoot);
+  } catch {
+    rootReal = path.resolve(allowedRoot);
+  }
+  const rootPrefix = ensureTrailingSep(rootReal);
+  const rawRootPrefix = ensureTrailingSep(path.resolve(allowedRoot));
+
+  const candidate = path.resolve(trimmed);
+  if (!candidate.startsWith(rootPrefix) && !candidate.startsWith(rawRootPrefix)) {
+    return fail(
+      `Por segurança, a pasta deve ficar dentro de ${allowedRoot} (para outro disco, defina PAPYR_DOCLING_MODELS_ROOT no .env).`
+    );
+  }
+
   let resolved: string;
   try {
-    resolved = fs.realpathSync(source.trim());
+    resolved = fs.realpathSync(candidate);
+  } catch {
+    return fail('A pasta não existe ou não pode ser lida.');
+  }
+  if (!resolved.startsWith(rootPrefix)) {
+    return fail(
+      `Por segurança, a pasta resolvida deve ficar dentro de ${allowedRoot} (para outro disco, defina PAPYR_DOCLING_MODELS_ROOT no .env).`
+    );
+  }
+  try {
     if (!fs.statSync(resolved).isDirectory()) return fail('O caminho informado não é uma pasta.');
   } catch {
     return fail('A pasta não existe ou não pode ser lida.');
@@ -311,6 +366,10 @@ export function validateModelsSource(
   const missing: string[] = [];
   for (const folder of REQUIRED_MODEL_FOLDERS) {
     const p = path.join(resolved, folder);
+    if (!p.startsWith(rootPrefix)) {
+      missing.push(folder);
+      continue;
+    }
     try {
       if (!fs.statSync(p).isDirectory() || fs.readdirSync(p).length === 0) missing.push(folder);
     } catch {
@@ -325,13 +384,31 @@ export function validateModelsSource(
 export async function copyModelsFolder(
   source: string,
   destDir: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  allowedRootDir?: string
 ): Promise<{ ok: true } | { ok: false; detail: string }> {
   try {
+    const allowedRoot = resolveAllowedModelsRoot(allowedRootDir);
+    let rootReal: string;
+    try {
+      rootReal = fs.realpathSync(allowedRoot);
+    } catch {
+      rootReal = path.resolve(allowedRoot);
+    }
+    const rootPrefix = ensureTrailingSep(rootReal);
+    const resolvedSource = fs.realpathSync(path.resolve(source));
+    if (!resolvedSource.startsWith(rootPrefix)) {
+      return { ok: false, detail: reasonMessage('models_source_invalid') };
+    }
+
     await fs.promises.mkdir(destDir, { recursive: true });
     for (const folder of REQUIRED_MODEL_FOLDERS) {
       if (signal.aborted) return { ok: false, detail: reasonMessage('cancelled') };
-      await fs.promises.cp(path.join(source, folder), path.join(destDir, folder), {
+      const srcFolder = path.join(resolvedSource, folder);
+      if (!srcFolder.startsWith(rootPrefix)) {
+        return { ok: false, detail: reasonMessage('models_source_invalid') };
+      }
+      await fs.promises.cp(srcFolder, path.join(destDir, folder), {
         recursive: true,
         force: true,
         dereference: false,
@@ -965,8 +1042,9 @@ export class DoclingManager {
       this.job.phase = 'preflight';
       this.job.steps.preflight = 'running';
       const modelsPresent = fs.existsSync(path.join(this.modelsDir(), MODELS_MARKER));
+      const allowedModelsRoot = this.deps.allowedModelsRoot?.();
       if (modelsSource) {
-        const check = validateModelsSource(modelsSource, this.modelsDir(), home);
+        const check = validateModelsSource(modelsSource, this.modelsDir(), home, allowedModelsRoot);
         if (!check.ok) {
           this.log(check.detail);
           return this.fail('preflight', 'models_source_invalid', check.detail);
@@ -1048,7 +1126,7 @@ export class DoclingManager {
       } else if (modelsSource) {
         this.job.steps.models = 'running';
         this.log(`Copiando modelos de ${modelsSource} ...`);
-        const copied = await copyModelsFolder(modelsSource, modelsDir, signal);
+        const copied = await copyModelsFolder(modelsSource, modelsDir, signal, allowedModelsRoot);
         if (signal.aborted) return this.fail('models', 'cancelled');
         if (!copied.ok) return this.fail('models', 'models_failed', copied.detail);
         fs.writeFileSync(path.join(modelsDir, MODELS_MARKER), new Date().toISOString());
