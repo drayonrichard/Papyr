@@ -56,11 +56,12 @@ function makeDeps(opts: FakeOptions): { deps: ManagerDeps; rec: Recorder } {
   const platform: NodeJS.Platform = 'linux';
 
   const fetchImpl: typeof fetch = async (input) => {
-    const url = String(input);
-    if (url.includes('pypi.org')) {
+    const parsed = new URL(String(input));
+    const host = parsed.hostname;
+    if (host === 'pypi.org') {
       return behavior === 'pypi_down' ? res(403, '<html>blocked</html>', { 'content-type': 'text/html' }) : res(200, 'ok');
     }
-    if (url.includes('huggingface.co')) {
+    if (host === 'huggingface.co') {
       if (behavior === 'zscaler') {
         return res(403, '<html><head><title>Zscaler</title></head>Access denied</html>', {
           server: 'Zscaler/6.2',
@@ -72,12 +73,12 @@ function makeDeps(opts: FakeOptions): { deps: ManagerDeps; rec: Recorder } {
           cause: { code: 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', message: 'unable to get local issuer certificate' },
         });
       }
-      return url.includes('/api/models/')
+      return parsed.pathname.startsWith('/api/models/')
         ? res(200, '{"id":"docling-project/docling-layout-heron"}', { 'content-type': 'application/json' })
         : res(200, '{"architectures":["x"]}', { 'content-type': 'application/json' });
     }
-    if (url.endsWith('/ready')) return res(200, '{"status":"ok"}');
-    if (url.endsWith('/v1/convert/file')) {
+    if (parsed.pathname === '/ready') return res(200, '{"status":"ok"}');
+    if (parsed.pathname === '/v1/convert/file') {
       return res(200, JSON.stringify({ document: { md_content: '# Papyr smoke test' } }), {
         'content-type': 'application/json',
       });
@@ -139,6 +140,7 @@ function makeDeps(opts: FakeOptions): { deps: ManagerDeps; rec: Recorder } {
       opts.processes?.delete(pid);
     },
     lockFileFor: () => opts.lockFile ?? null,
+    allowedModelsRoot: () => path.dirname(opts.home),
   };
   return { deps, rec };
 }
@@ -326,14 +328,16 @@ async function main() {
 
     const homeW = freshHome('a-weights');
     const modelsW = path.join(homeW, 'models');
-    assert.equal(validateModelsSource(weights, modelsW, homeW).ok, true);
-    assert.equal(validateModelsSource('relativo/pasta', modelsW, homeW).ok, false);
-    assert.equal(validateModelsSource('', modelsW, homeW).ok, false);
-    assert.equal(validateModelsSource(path.join(root, 'nao-existe'), modelsW, homeW).ok, false);
-    assert.equal(validateModelsSource(path.join(homeW, 'qualquer'), modelsW, homeW).ok, false);
+    assert.equal(validateModelsSource(weights, modelsW, homeW, root).ok, true);
+    assert.equal(validateModelsSource('relativo/pasta', modelsW, homeW, root).ok, false);
+    assert.equal(validateModelsSource('', modelsW, homeW, root).ok, false);
+    assert.equal(validateModelsSource('//evil.host/share/models', modelsW, homeW, root).ok, false);
+    assert.equal(validateModelsSource(path.dirname(root), modelsW, homeW, root).ok, false);
+    assert.equal(validateModelsSource(path.join(root, 'nao-existe'), modelsW, homeW, root).ok, false);
+    assert.equal(validateModelsSource(path.join(homeW, 'qualquer'), modelsW, homeW, root).ok, false);
     const incomplete = path.join(root, 'weights-incomplete');
     fs.mkdirSync(path.join(incomplete, REQUIRED_MODEL_FOLDERS[0]), { recursive: true });
-    const inc = validateModelsSource(incomplete, modelsW, homeW);
+    const inc = validateModelsSource(incomplete, modelsW, homeW, root);
     assert.equal(inc.ok, false);
     assert.ok(!inc.ok && inc.detail.includes(REQUIRED_MODEL_FOLDERS[1]));
 

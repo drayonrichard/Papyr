@@ -32,6 +32,7 @@ export type PdfIntegrityStatus =
 export type MarkdownSourceMode =
   | 'local_library'
   | 'local_docling'
+  | 'arxiv_html'
   | 'hybrid_ai'
   | 'ai_multimodal'
   | 'legacy_text';
@@ -57,9 +58,13 @@ export interface PdfExtractionDiagnostics {
   tableRowCount?: number;
   formulaCount?: number;
   invalidFormulaCount?: number;
-  localEngine?: 'node_native' | 'docling';
+  localEngine?: 'node_native' | 'docling' | 'arxiv_html';
   /** Tables the native engine rebuilt from text positions (gridless tables @pdf2md/core left as plain lines). */
   nativeTablesRebuilt?: number;
+  /** Math blocks / inline expressions reconstructed by server/nativeMath.ts. */
+  nativeMathRebuilt?: number;
+  /** Figures / vector diagrams extracted with crop anchors by server/nativeFigures.ts. */
+  nativeFiguresExtracted?: number;
   visualPagesDetected?: PdfVisualPageSignal[];
   aiRefinedPages?: number[];
   removedSpuriousLinksCount?: number;

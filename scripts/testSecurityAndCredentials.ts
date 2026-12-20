@@ -34,6 +34,9 @@ import {
   validateRefinedPageMarkdown,
 } from '../server/gemini.ts';
 import { runAbortableBatch } from '../src/utils/batchRunner.ts';
+import { cleanDoiValue, decodeCommonEntities } from '../src/utils/paperDedup.ts';
+import { escapeMarkdownTableCell } from '../src/utils/markdownTableEscape.ts';
+import { makeSafePdfFilename, normalizeAcademicSectionText } from '../server/scraper.ts';
 import {
   ALL_GEMINI_CATALOG_IDS,
   doesModelBelongToProvider,
@@ -571,6 +574,27 @@ async function main(): Promise<void> {
       });
       assert.equal(res.aborted, true);
       assert.deepEqual(processed, [1, 2]);
+    });
+
+    await test('decodeCommonEntities decodes HTML entities in a single pass without double-unescaping', () => {
+      assert.equal(decodeCommonEntities('&amp;lt;script&amp;gt;'), '&lt;script&gt;');
+      assert.equal(decodeCommonEntities('A &amp; B &lt;3 &quot;hi&quot;'), 'A & B <3 "hi"');
+    });
+
+    await test('escapeMarkdownTableCell escapes backslashes, pipes, and newlines safely even when truncated', () => {
+      assert.equal(escapeMarkdownTableCell('foo\\|bar\nbaz'), 'foo\\\\\\|bar baz');
+      assert.equal(escapeMarkdownTableCell('a|b\\c', 4), 'a\\|b\\\\');
+    });
+
+    await test('cleanDoiValue, makeSafePdfFilename, and normalizeAcademicSectionText run in linear time on pathological inputs', () => {
+      const start = Date.now();
+      assert.equal(cleanDoiValue(`10.1234/abc${';'.repeat(50_000)}X`).startsWith('10.1234/abc'), true);
+      assert.equal(cleanDoiValue('doi: 10.1234/abc.;, '), '10.1234/abc');
+      assert.equal(makeSafePdfFilename(`${'-'.repeat(50_000)}a`, 'https://example.org/paper.pdf'), 'paper.pdf');
+      const normalized = normalizeAcademicSectionText(`Intro\n${'\n'.repeat(15_000)}Outro`);
+      assert.ok(normalized.includes('Intro') && normalized.includes('Outro'));
+      const elapsedMs = Date.now() - start;
+      assert.ok(elapsedMs < 1500, `Expected linear-time completion (<1500ms), got ${elapsedMs}ms`);
     });
 
     console.log(`\nAll ${passed} security & credential tests passed.\n`);

@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 import crypto from 'node:crypto';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import http from 'node:http';
 import multer from 'multer';
 import path from 'node:path';
@@ -341,39 +342,36 @@ function requireLocalSession(
   return next();
 }
 
-// Lightweight per-client sliding-window rate limiter for scraping and AI endpoints
-const rateLimitBuckets = new Map<string, number[]>();
+const RATE_LIMIT_MESSAGE = {
+  error: 'Limite temporário de requisições locais atingido. Aguarde alguns segundos e tente novamente.',
+};
 
-function createRateLimiter(maxRequests: number, windowMs: number, scope = 'api') {
-  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-    // Each limiter keeps its own bucket: sharing one counter made a dedicated limiter also count all other API traffic
-    const clientKey = `${scope}:${String(req.ip || req.socket.remoteAddress || 'local')}`;
-    const now = Date.now();
-    const cutoff = now - windowMs;
-    const timestamps = (rateLimitBuckets.get(clientKey) || []).filter((ts) => ts > cutoff);
-    if (timestamps.length >= maxRequests) {
-      return res.status(429).json({
-        error: 'Limite temporário de requisições locais atingido. Aguarde alguns segundos e tente novamente.',
-      });
-    }
-    timestamps.push(now);
-    rateLimitBuckets.set(clientKey, timestamps);
-    if (rateLimitBuckets.size > 500) {
-      for (const [key, list] of rateLimitBuckets.entries()) {
-        if (list.every((ts) => ts <= cutoff)) {
-          rateLimitBuckets.delete(key);
-        }
-      }
-    }
-    return next();
-  };
-}
+// Generous local-first rate limits: prevents runaway loops / floods without blocking
+// batch PDF imports (100+ files), binary PDF chunk transfers, or 1s Docling status polling.
+const apiRateLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 1_500,
+  standardHeaders: false,
+  legacyHeaders: false,
+  validate: false,
+  message: RATE_LIMIT_MESSAGE,
+});
 
-const apiRateLimiter = createRateLimiter(120, 60_000);
+const spaFallbackLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 1_500,
+  standardHeaders: false,
+  legacyHeaders: false,
+  validate: false,
+  message: RATE_LIMIT_MESSAGE,
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, timestamp: Date.now() });
 });
+
+// Rate-limit all /api endpoints below BEFORE session/origin checks and upstream calls
+app.use('/api', apiRateLimiter);
 
 // Mint ephemeral in-memory session token for same-origin browser clients
 app.post('/api/session/init', requireSameOriginAndHeader, (_req, res) => {
@@ -396,15 +394,15 @@ app.get('/api/session/status', requireSameOriginAndHeader, (req, res) => {
   });
 });
 
-// Protect all operational API endpoints below with local session + rate limiting
-app.use('/api/credentials', requireLocalSession, apiRateLimiter);
-app.use('/api/ai', requireLocalSession, apiRateLimiter);
-app.use('/api/pdf', requireLocalSession, apiRateLimiter);
-app.use('/api/sheets', requireLocalSession, apiRateLimiter);
-app.use('/api/search', requireLocalSession, apiRateLimiter);
-app.use('/api/articles', requireLocalSession, apiRateLimiter);
-app.use('/api/framework', requireLocalSession, apiRateLimiter);
-app.use('/api/synthesis', requireLocalSession, apiRateLimiter);
+// Protect all operational API endpoints below with local session
+app.use('/api/credentials', requireLocalSession);
+app.use('/api/ai', requireLocalSession);
+app.use('/api/pdf', requireLocalSession);
+app.use('/api/sheets', requireLocalSession);
+app.use('/api/search', requireLocalSession);
+app.use('/api/articles', requireLocalSession);
+app.use('/api/framework', requireLocalSession);
+app.use('/api/synthesis', requireLocalSession);
 
 function buildCredentialsPublicSnapshot(): {
   provider: ReturnType<typeof getAIProviderStatus>;
@@ -521,7 +519,14 @@ app.post('/api/ai/local/detect', async (_req, res) => {
 
 // Optional local IBM Docling: opt-in, requirements preflight and one-click activation.
 // Everything here is loopback-only and runs behind the local session + rate limiter above.
-const doclingActionLimiter = createRateLimiter(10, 60_000, 'docling-actions');
+const doclingActionLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: 30,
+  standardHeaders: false,
+  legacyHeaders: false,
+  validate: false,
+  message: RATE_LIMIT_MESSAGE,
+});
 
 app.get('/api/pdf/docling/status', (_req, res) => {
   return res.json(doclingManager.getStatus());
@@ -607,9 +612,14 @@ app.post('/api/pdf/docling/external', async (req, res) => {
 });
 
 function isGoogleLoginHtml(text: string, finalUrl: string): boolean {
-  const lowerUrl = finalUrl.toLowerCase();
-  if (lowerUrl.includes('accounts.google.com') || lowerUrl.includes('servicelogin')) {
-    return true;
+  try {
+    const parsed = new URL(finalUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'accounts.google.com' || parsed.pathname.toLowerCase().includes('/servicelogin')) {
+      return true;
+    }
+  } catch {
+    // Ignore malformed finalUrl and fall back to HTML head inspection
   }
   const head = text.slice(0, 2500).toLowerCase();
   return (
@@ -1455,15 +1465,23 @@ app.post('/api/articles/pdf-to-markdown-ai', upload.single('pdf'), async (req, r
   }
 });
 
+const MAX_EXTRACT_RAW_TEXT_CHARS = 15 * 1024 * 1024; // Aligned with express.json({ limit: '15mb' })
+
 // 1d. On-demand section segmentation from saved raw Markdown (.md) (Stage 3: Inspect & Validate)
 app.post('/api/articles/extract-sections', async (req, res) => {
   try {
-    const rawText = String(req.body?.rawText || '');
-    if (rawText.trim().length < 40) {
+    const rawValue: unknown = req.body?.rawText;
+    if (typeof rawValue !== 'string' || rawValue.trim().length < 40) {
       return res.status(400).json({
         error: 'Arquivo .md / texto bruto insuficiente para segmentar seções científicas.',
       });
     }
+    if (rawValue.length > MAX_EXTRACT_RAW_TEXT_CHARS) {
+      return res.status(413).json({
+        error: 'Arquivo .md / texto bruto excede o limite de transporte JSON (15 MB).',
+      });
+    }
+    const rawText = rawValue;
 
     const sections = extractSectionsFromMarkdown(rawText);
     let introductionText = sections.introductionText;
@@ -1973,6 +1991,7 @@ app.post('/api/articles/validate-unified', async (req, res) => {
           markdownSource:
             article.markdownSource === 'local_library' ||
             article.markdownSource === 'local_docling' ||
+            article.markdownSource === 'arxiv_html' ||
             article.markdownSource === 'hybrid_ai' ||
             article.markdownSource === 'ai_multimodal' ||
             article.markdownSource === 'legacy_text'
@@ -2185,7 +2204,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', spaFallbackLimiter, (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

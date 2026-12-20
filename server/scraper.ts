@@ -2,7 +2,19 @@ import * as cheerio from 'cheerio';
 import { convert as convertPdfToMarkdownCore, MAX_FILE_SIZE as PDF2MD_MAX_FILE_SIZE } from '@pdf2md/core';
 import { convertPdfWithLocalDocling } from './doclingClient.ts';
 import { postProcessScientificMarkdown } from './markdownPostProcess.ts';
-import { injectGridlessTables, type NativeTextItem } from './nativeTables.ts';
+import {
+  injectGridlessTables,
+  type NativeTextItem,
+  type NativeVectorRect,
+  type RebuiltTable,
+} from './nativeTables.ts';
+import { injectNativeFigures } from './nativeFigures.ts';
+import { reconstructNativeMathOnPage } from './nativeMath.ts';
+import {
+  buildArxivHtmlUrl,
+  convertArxivLaTeXmlToMarkdown,
+  extractArxivId,
+} from './arxivHtmlConverter.ts';
 import {
   assertSafePublicUrl,
   buildDoiUrl,
@@ -14,9 +26,14 @@ import {
 export { assertSafePublicUrl };
 
 let nativeTableRebuildEnabled = true;
+let nativeMathRebuildEnabled = true;
 /** Test hook: turns the gridless table rebuild off/on to compare against the plain @pdf2md/core output. */
 export function __setNativeTableRebuildForTests(enabled: boolean): void {
   nativeTableRebuildEnabled = enabled;
+}
+/** Test hook: turns the 2D native math reconstructor off/on. */
+export function __setNativeMathRebuildForTests(enabled: boolean): void {
+  nativeMathRebuildEnabled = enabled;
 }
 import { PDFDocument } from 'pdf-lib';
 import { getDocumentProxy, getResolvedPDFJS } from 'unpdf';
@@ -251,10 +268,16 @@ function isStructuralMarkdownBlockLine(trimmedLine: string): boolean {
  * 4. Reflowing artificial PDF column line wraps (\n and mid-sentence \n\n) into clean, compact paragraphs
  *    while preserving Markdown headings, lists, tables, and math/code blocks.
  */
-export function normalizeAcademicSectionText(rawSection: string): string {
-  if (!rawSection) return '';
+// Aligned with the 15 MB Express JSON body ceiling so full monographs, surveys, and
+// 300+ page technical reports are never truncated while keeping an explicit static bound.
+const MAX_SECTION_CHARS = 15 * 1024 * 1024;
+const MAX_SECTION_LINES = 500_000;
 
-  let cleaned = sanitizeAcademicText(rawSection)
+export function normalizeAcademicSectionText(rawSection: string): string {
+  if (typeof rawSection !== 'string' || !rawSection) return '';
+
+  const boundedSection = rawSection.slice(0, MAX_SECTION_CHARS);
+  const cleaned = sanitizeAcademicText(boundedSection)
     // Remove inline ACM/IEEE page-1 author contact & license blocks embedded mid-section
     .replace(
       /\bAuthors['’]\s+Contact\s+Information:[\s\S]*?(?:Creative\s+Commons[^\n]*|owner\/author\(s\)\.|https?:\/\/doi\.org\/[^\s\n]+)/gi,
@@ -269,40 +292,40 @@ export function normalizeAcademicSectionText(rawSection: string): string {
     // Repair spaced intra-word hyphens ("multi - step" -> "multi-step")
     .replace(/\b([A-Za-zÀ-ÿ]{2,})[ \t]+-[ \t]+([a-zà-ÿ]{2,})\b/g, '$1-$2');
 
-  const rawLines = cleaned.split('\n');
+  const rawLines = cleaned.split('\n').slice(0, MAX_SECTION_LINES);
+  const rawLineLimit = Math.min(rawLines.length, MAX_SECTION_LINES);
+
+  // Precompute next non-empty trimmed line in O(N) to avoid quadratic scans over blank lines
+  const nextNonEmptyByIndex = new Array<string>(rawLineLimit);
+  let nextNonEmptySeen = '';
+  for (let i = rawLineLimit - 1; i >= 0; i--) {
+    nextNonEmptyByIndex[i] = nextNonEmptySeen;
+    const t = rawLines[i].trim();
+    if (t) nextNonEmptySeen = t;
+  }
 
   // Pass 1: Filter out empty lines that artificially split a single wrapped sentence
   const compactLines: string[] = [];
   let inCodeOrMathFence = false;
+  let lastNonEmptyLine = '';
 
-  for (let i = 0; i < rawLines.length; i++) {
+  for (let i = 0; i < rawLineLimit; i++) {
     const trimmed = rawLines[i].trim();
     if (/^(?:```|\$\$)/.test(trimmed)) {
       inCodeOrMathFence = !inCodeOrMathFence;
       compactLines.push(trimmed);
+      lastNonEmptyLine = trimmed;
       continue;
     }
     if (inCodeOrMathFence) {
       compactLines.push(rawLines[i]);
+      if (trimmed) lastNonEmptyLine = trimmed;
       continue;
     }
 
     if (!trimmed) {
-      // Find previous non-empty line and next non-empty line
-      let prevNonEmpty = '';
-      for (let p = compactLines.length - 1; p >= 0; p--) {
-        if (compactLines[p].trim()) {
-          prevNonEmpty = compactLines[p].trim();
-          break;
-        }
-      }
-      let nextNonEmpty = '';
-      for (let n = i + 1; n < rawLines.length; n++) {
-        if (rawLines[n].trim()) {
-          nextNonEmpty = rawLines[n].trim();
-          break;
-        }
-      }
+      const prevNonEmpty = lastNonEmptyLine;
+      const nextNonEmpty = nextNonEmptyByIndex[i] || '';
 
       if (
         prevNonEmpty &&
@@ -333,13 +356,15 @@ export function normalizeAcademicSectionText(rawSection: string): string {
           .replace(/([(\[{])[ \t]+/g, '$1');
 
     compactLines.push(normalizedLine);
+    lastNonEmptyLine = normalizedLine;
   }
 
   // Pass 2: Reflow consecutive wrapped prose lines into continuous paragraphs
   const reflowed: string[] = [];
   inCodeOrMathFence = false;
+  const compactLimit = Math.min(compactLines.length, MAX_SECTION_LINES);
 
-  for (let i = 0; i < compactLines.length; i++) {
+  for (let i = 0; i < compactLimit; i++) {
     const line = compactLines[i];
     if (/^(?:```|\$\$)/.test(line)) {
       inCodeOrMathFence = !inCodeOrMathFence;
@@ -1046,10 +1071,45 @@ export function computeMarkdownStructureStats(markdown: string): {
 
 function stripMarkdownSyntaxForParity(markdown: string): string {
   return markdown
+    .replace(/!\[([^\]]*)\]\(#papyr-figure:[^)]+\)/g, '')
     .replace(/\[([^\]]+)\]\((?:https?:\/\/|mailto:)[^)]+\)/g, '$1')
+    .replace(/\\(?:begin|end)\{[a-zA-Z*]+\}/g, ' ')
+    .replace(/\\(?:mathcal|mathbb|mathbf|hat|tilde|bar|vec|dot|qquad|quad|text)\b/g, ' ')
     .replace(/^#{1,6}\s+/gm, '')
     .replace(/^\|[\s:-]+(?:\|[\s:-]+)+\|\s*$/gm, '')
     .replace(/^```[^\n]*$/gm, '');
+}
+
+const STANDALONE_A_WORDS = new Set([
+  'STUDY', 'SURVEY', 'REVIEW', 'SYSTEMATIC', 'NEW', 'NOVEL', 'FRAMEWORK', 'METHOD',
+  'MODEL', 'COMPARATIVE', 'COMPREHENSIVE', 'DEEP', 'LARGE', 'EMPIRICAL', 'UNIFIED',
+  'BENCHMARK', 'CASE', 'META', 'THE', 'IN', 'OF', 'FOR', 'TO', 'ON', 'AND',
+]);
+
+/**
+ * Repairs IEEE/LaTeX fake Small-Caps splits emitted by `@pdf2md/core` (e.g.
+ * "D ATA S OURCES C ONSULTED IN THE I NTEGRATIVE R EVIEW" -> "DATA SOURCES CONSULTED IN THE INTEGRATIVE REVIEW",
+ * "J AN. 2024 – A PR. 2026" -> "JAN. 2024 – APR. 2026").
+ */
+export function repairSplitSmallCaps(text: string): string {
+  if (!text) return text;
+  return text
+    .split('\n')
+    .map((line) => {
+      const splitMatches = line.match(/(?<![A-Za-zÀ-ÿ])([A-Z]) ([A-Z]{2,}\.?)\b/g);
+      if (!splitMatches || splitMatches.length < 2) return line;
+      return line.replace(
+        /(?<![A-Za-zÀ-ÿ])([A-Z]) ([A-Z]{2,}\.?)(?=$|[\s,.;:)\]}–-])/g,
+        (full, initial: string, rest: string) => {
+          const cleanRest = rest.replace(/\.$/, '');
+          if (initial === 'A' && !rest.endsWith('.') && STANDALONE_A_WORDS.has(cleanRest)) {
+            return full;
+          }
+          return `${initial}${rest}`;
+        }
+      );
+    })
+    .join('\n');
 }
 
 /**
@@ -1560,7 +1620,9 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
 
   // 2. Compute exact PDF stream ground-truth non-whitespace char count, page count, math fonts & visual complexity
   const pdfjs = await getResolvedPDFJS();
-  const pdfProxy = await getDocumentProxy(new Uint8Array(buffer));
+  const pdfProxy = await getDocumentProxy(new Uint8Array(buffer), {
+    fontExtraProperties: true,
+  } as never);
   let pdfStreamNonWsChars = 0;
   let extractedPages = 0;
   const pageCount = pdfProxy.numPages;
@@ -1568,20 +1630,74 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
   const unpdfPageTexts: string[] = [];
   const nativeItemsByPage = new Map<number, NativeTextItem[]>();
   const mathFontKeysByPage = new Map<number, Set<string>>();
+  const pageDimensionsByPage = new Map<number, { width: number; height: number }>();
+  const vectorRectsByPage = new Map<number, NativeVectorRect[]>();
+  const imageRectsByPage = new Map<number, NativeVectorRect[]>();
+
+  const mulMatrix = (m1: number[], m2: number[]): number[] => [
+    m1[0] * m2[0] + m1[2] * m2[1],
+    m1[1] * m2[0] + m1[3] * m2[1],
+    m1[0] * m2[2] + m1[2] * m2[3],
+    m1[1] * m2[2] + m1[3] * m2[3],
+    m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+    m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+  ];
+
+  const applyPt = (m: number[], x: number, y: number): [number, number] => [
+    m[0] * x + m[2] * y + m[4],
+    m[1] * x + m[3] * y + m[5],
+  ];
+
+  const rectFromCtm = (
+    m: number[],
+    rx: number,
+    ry: number,
+    rw: number,
+    rh: number,
+    vpHeight: number
+  ): NativeVectorRect | null => {
+    const pts = [
+      applyPt(m, rx, ry),
+      applyPt(m, rx + rw, ry),
+      applyPt(m, rx, ry + rh),
+      applyPt(m, rx + rw, ry + rh),
+    ];
+    const xs = pts.map((p) => p[0]);
+    const ys = pts.map((p) => vpHeight - p[1]);
+    const x0 = Math.min(...xs);
+    const x1 = Math.max(...xs);
+    const y0 = Math.min(...ys);
+    const y1 = Math.max(...ys);
+    const width = x1 - x0;
+    const rawHeight = y1 - y0;
+    if (!Number.isFinite(width) || !Number.isFinite(rawHeight) || width <= 0 || rawHeight < 0) return null;
+    const isHorizontalRule = rawHeight <= 3.0 && width >= 40;
+    if (!isHorizontalRule && rawHeight <= 0) return null;
+    return {
+      x: x0,
+      y: y0,
+      width,
+      height: isHorizontalRule ? Math.max(rawHeight, 1) : rawHeight,
+      isHorizontalRule,
+    };
+  };
 
   for (let p = 1; p <= pageCount; p++) {
     const page = await pdfProxy.getPage(p);
     const tc = await page.getTextContent();
     const pageViewport = page.getViewport({ scale: 1 });
+    pageDimensionsByPage.set(p, { width: pageViewport.width, height: pageViewport.height });
     const pageNativeItems: NativeTextItem[] = [];
     for (const raw of tc.items) {
       if (!('str' in raw) || typeof raw.str !== 'string' || raw.str.trim().length === 0) continue;
+      const exactFontSize = Math.abs(raw.transform[3]) || raw.height || 10;
       pageNativeItems.push({
         str: raw.str,
         x: raw.transform[4],
         y: pageViewport.height - raw.transform[5],
         width: raw.width,
-        height: raw.height || Math.abs(raw.transform[3]),
+        height: raw.height || exactFontSize,
+        fontSize: exactFontSize,
         fontKey: raw.fontName,
       });
     }
@@ -1642,23 +1758,88 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
     let imageOpsCount = 0;
     let constructPathCount = 0;
     let formXObjectCount = 0;
+    const pageVectorRects: NativeVectorRect[] = [];
+    const pageImageRects: NativeVectorRect[] = [];
     try {
       const opList = await page.getOperatorList();
       const fnArray = opList?.fnArray || [];
       const argsArray = opList?.argsArray || [];
       const ops = pdfjs.OPS;
+      let ctm: number[] = [1, 0, 0, 1, 0, 0];
+      const ctmStack: number[][] = [];
+
       for (let i = 0; i < fnArray.length; i++) {
         const fn = fnArray[i];
-        if (
+        if (fn === ops.save) {
+          ctmStack.push([...ctm]);
+        } else if (fn === ops.restore) {
+          const prev = ctmStack.pop();
+          if (prev) ctm = prev;
+        } else if (fn === ops.transform) {
+          const m = argsArray[i];
+          if (Array.isArray(m) && m.length === 6) {
+            ctm = mulMatrix(ctm, m as number[]);
+          }
+        } else if (
           fn === ops.paintImageXObject ||
           fn === ops.paintInlineImageXObject ||
           fn === ops.paintImageMaskXObject
         ) {
           imageOpsCount++;
+          const imgRect = rectFromCtm(ctm, 0, 0, 1, 1, pageViewport.height);
+          if (imgRect && imgRect.width >= 20 && imgRect.height >= 16) {
+            pageImageRects.push(imgRect);
+          }
         } else if (fn === ops.constructPath) {
           constructPathCount++;
+          // pdfjs-dist v6.5+ emits constructPath(op, data, minMax) where minMax is Float32Array[minX, minY, maxX, maxY] in user space
+          const minMax = argsArray[i]?.[2];
+          if (minMax && typeof minMax.length === 'number' && minMax.length >= 4) {
+            const minX = Number(minMax[0]);
+            const minY = Number(minMax[1]);
+            const maxX = Number(minMax[2]);
+            const maxY = Number(minMax[3]);
+            const rect = rectFromCtm(ctm, minX, minY, maxX - minX, maxY - minY, pageViewport.height);
+            if (rect && (rect.isHorizontalRule || (rect.width >= 24 && rect.height >= 10))) {
+              pageVectorRects.push(rect);
+            }
+          } else {
+            // Fallback for legacy PDF.js [subOps[], coords[]] operator lists
+            const subOps = argsArray[i]?.[0];
+            const coords = argsArray[i]?.[1];
+            if (Array.isArray(subOps) && Array.isArray(coords)) {
+              let ci = 0;
+              for (const sub of subOps) {
+                if (sub === ops.moveTo || sub === ops.lineTo) {
+                  ci += 2;
+                } else if (sub === ops.curveTo) {
+                  ci += 6;
+                } else if (sub === ops.curveTo2 || sub === ops.curveTo3) {
+                  ci += 4;
+                } else if (sub === ops.rectangle) {
+                  const rx = Number(coords[ci]);
+                  const ry = Number(coords[ci + 1]);
+                  const rw = Number(coords[ci + 2]);
+                  const rh = Number(coords[ci + 3]);
+                  ci += 4;
+                  const rect = rectFromCtm(ctm, rx, ry, rw, rh, pageViewport.height);
+                  if (rect && (rect.isHorizontalRule || (rect.width >= 24 && rect.height >= 10))) {
+                    pageVectorRects.push(rect);
+                  }
+                }
+              }
+            }
+          }
         } else if (fn === ops.paintFormXObjectBegin) {
           formXObjectCount++;
+          ctmStack.push([...ctm]);
+          const m = argsArray[i]?.[0];
+          if (Array.isArray(m) && m.length === 6) {
+            ctm = mulMatrix(ctm, m as number[]);
+          }
+        } else if (fn === ops.paintFormXObjectEnd) {
+          const prev = ctmStack.pop();
+          if (prev) ctm = prev;
         } else if (!hasMathFont && fn === ops.setFont) {
           const fontArg = argsArray[i]?.[0];
           if (typeof fontArg === 'string' && PDF_MATH_FONT_REGEX.test(fontArg)) {
@@ -1666,9 +1847,52 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
           }
         }
       }
+
+      // Enrich NativeTextItems with real PostScript BaseFont names resolved in page.commonObjs
+      const commonObjs = (page as unknown as { commonObjs?: { has?: (k: string) => boolean; get?: (k: string) => unknown } }).commonObjs;
+      if (commonObjs && typeof commonObjs.get === 'function') {
+        const fontMetaCache = new Map<string, { baseFontName: string; isBold: boolean; isItalic: boolean }>();
+        for (const fk of pageFontNames) {
+          try {
+            if (typeof commonObjs.has === 'function' && !commonObjs.has(fk)) continue;
+            const obj = commonObjs.get(fk) as { name?: string; bold?: boolean; italic?: boolean } | null;
+            if (!obj || typeof obj !== 'object') continue;
+            const rawName = typeof obj.name === 'string' ? obj.name : '';
+            const baseFontName = rawName.replace(/^[A-Z]{6}\+/, '');
+            if (baseFontName) {
+              fontMetaCache.set(fk, {
+                baseFontName,
+                isBold: Boolean(obj.bold) || /(?:bold|cmbx|lmbx|\-bd\b)/i.test(baseFontName),
+                isItalic: Boolean(obj.italic) || /(?:italic|oblique|cmmi|cmti|sl\d)/i.test(baseFontName),
+              });
+              if (PDF_MATH_FONT_REGEX.test(baseFontName)) {
+                hasMathFont = true;
+                const keys = mathFontKeysByPage.get(p) ?? new Set<string>();
+                keys.add(fk);
+                mathFontKeysByPage.set(p, keys);
+              }
+            }
+          } catch {
+            // Font object not resolved; ignore cleanly
+          }
+        }
+        if (fontMetaCache.size > 0) {
+          for (const ni of pageNativeItems) {
+            if (!ni.fontKey) continue;
+            const meta = fontMetaCache.get(ni.fontKey);
+            if (meta) {
+              ni.baseFontName = meta.baseFontName;
+              ni.isBold = meta.isBold;
+              ni.isItalic = meta.isItalic;
+            }
+          }
+        }
+      }
     } catch {
       // Operator inspection is best-effort; text heuristics still run
     }
+    vectorRectsByPage.set(p, pageVectorRects);
+    imageRectsByPage.set(p, pageImageRects);
 
     const signal = detectVisualReasonsForPage({
       pageNumber: p,
@@ -1785,20 +2009,77 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
     }
   }
 
-  // 4b. Native engine only: rebuild gridless tables that @pdf2md/core left as plain lines. Docling already does
-  // its own table recognition, and the rebuild only reformats words that are already on the page.
+  // 4b. Native engine only: repair fake Small-Caps, rebuild gridless tables (1-col & 2-col),
+  // extract figure crop anchors / PRISMA vector boxes, and reconstruct 2D KaTeX math.
   let nativeTablesRebuilt = 0;
-  if (localEngine === 'node_native' && nativeTableRebuildEnabled) {
+  let nativeFiguresExtracted = 0;
+  let nativeMathRebuilt = 0;
+  if (localEngine === 'node_native') {
     finalPageMarkdowns = finalPageMarkdowns.map((pg, idx) => {
-      try {
-        const rebuilt = injectGridlessTables(pg, nativeItemsByPage.get(idx + 1) ?? [], {
-          mathFontKeys: mathFontKeysByPage.get(idx + 1),
-        });
-        nativeTablesRebuilt += rebuilt.injected;
-        return rebuilt.markdown;
-      } catch {
-        return pg;
+      const pageNum = idx + 1;
+      const items = nativeItemsByPage.get(pageNum) ?? [];
+      const dims = pageDimensionsByPage.get(pageNum) ?? { width: 612, height: 792 };
+      const vectorRects = vectorRectsByPage.get(pageNum) ?? [];
+      const imageRects = imageRectsByPage.get(pageNum) ?? [];
+      const horizontalRules = vectorRects.filter((r) => r.isHorizontalRule);
+      const horizontalRulesY = horizontalRules.map((r) => r.y);
+
+      let nextPg = pg;
+      let pageTables: RebuiltTable[] = [];
+
+      if (nativeTableRebuildEnabled) {
+        try {
+          const rebuilt = injectGridlessTables(nextPg, items, {
+            mathFontKeys: mathFontKeysByPage.get(pageNum),
+            pageWidth: dims.width,
+            horizontalRulesY,
+            horizontalRules,
+          });
+          nativeTablesRebuilt += rebuilt.injected;
+          pageTables = rebuilt.tables;
+          nextPg = rebuilt.markdown;
+        } catch {
+          // Keep current page Markdown on table error
+        }
       }
+
+      let pageFigures: Array<{ yTop: number; yBottom: number; xLeft: number; xRight: number }> = [];
+      try {
+        const figRes = injectNativeFigures(nextPg, {
+          pageNumber: pageNum,
+          pageWidth: dims.width,
+          pageHeight: dims.height,
+          items,
+          vectorRects,
+          imageRects,
+          tables: pageTables,
+        });
+        nativeFiguresExtracted += figRes.injected;
+        pageFigures = figRes.figures;
+        nextPg = figRes.markdown;
+      } catch {
+        // Keep current page Markdown on figure error
+      }
+
+      if (nativeMathRebuildEnabled) {
+        try {
+          const mathRes = reconstructNativeMathOnPage(nextPg, items, {
+            pageWidth: dims.width,
+            tables: pageTables,
+            excludedRegions: pageFigures,
+            vectorRects,
+          });
+          if (mathRes.applied) {
+            nativeMathRebuilt += mathRes.rebuiltFormulas;
+            nextPg = mathRes.markdown;
+          }
+        } catch {
+          // Keep current page Markdown on math error
+        }
+      }
+
+      // Repair split IEEE Small-Caps AFTER token matching for tables/figures/math so coordinates and tokens stay aligned.
+      return repairSplitSmallCaps(nextPg);
     });
   }
 
@@ -1829,6 +2110,8 @@ export async function extractRawPdfWithDiagnostics(buffer: Buffer): Promise<{
     invalidFormulaCount: totalInvalidFormulas,
     localEngine,
     nativeTablesRebuilt,
+    nativeMathRebuilt,
+    nativeFiguresExtracted,
   };
 
   return {
@@ -2427,18 +2710,30 @@ export function verifyPdfMatchesArticle(input: {
   };
 }
 
-function makeSafePdfFilename(title: string, finalUrl: string): string {
-  const fromTitle = title
+function trimEdgeFilenamePunctuation(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === '-' || value[start] === '_' || value[start] === '.')) {
+    start++;
+  }
+  while (end > start && (value[end - 1] === '-' || value[end - 1] === '_' || value[end - 1] === '.')) {
+    end--;
+  }
+  return value.slice(start, end);
+}
+
+export function makeSafePdfFilename(title: string, finalUrl: string): string {
+  const sanitized = String(title || '')
+    .slice(0, 256)
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-zA-Z0-9._-]+/g, '-')
-    .replace(/^[-_.]+|[-_.]+$/g, '')
-    .slice(0, 64);
+    .replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const fromTitle = trimEdgeFilenamePunctuation(sanitized).slice(0, 64);
   if (fromTitle.length >= 4) return `${fromTitle}.pdf`;
   try {
     const u = new URL(finalUrl);
-    const tail = u.pathname.split('/').filter(Boolean).pop() || 'article';
-    const cleanTail = tail.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 64);
+    const tail = (u.pathname.split('/').filter(Boolean).pop() || 'article').slice(0, 128);
+    const cleanTail = trimEdgeFilenamePunctuation(tail.replace(/[^a-zA-Z0-9._-]+/g, '-')).slice(0, 64) || 'article';
     return cleanTail.toLowerCase().endsWith('.pdf') ? cleanTail : `${cleanTail}.pdf`;
   } catch {
     return 'article.pdf';
@@ -2698,15 +2993,66 @@ async function tryFetchRawDocument(
         // Keep inferred source
       }
 
-      const visualCount = parsed.diagnostics.visualPagesDetected?.length ?? 0;
+      // Bonus 0-token ground-truth LaTeX path for arXiv papers: probe official arxiv.org/html/<id>
+      // while keeping the downloaded original PDF binary intact.
+      let finalRawText = parsed.rawText;
+      let finalRawMarkdown = parsed.rawMarkdown;
+      let finalPageMarkdowns = parsed.pageMarkdowns;
+      let finalMarkdownSource = parsed.markdownSource;
+      let finalDiagnostics = {
+        ...parsed.diagnostics,
+        identityMatchScore: identity.score,
+      };
+
+      if (parsed.diagnostics.localEngine !== 'docling') {
+        const arxivId = extractArxivId({
+          url: finalUrl,
+          doi: ctx.expectedDoi,
+          firstPageText: parsed.pageMarkdowns[0] || parsed.rawMarkdown.slice(0, 1500),
+        });
+        const arxivHtmlUrl = arxivId ? buildArxivHtmlUrl(arxivId) : null;
+        if (arxivHtmlUrl) {
+          try {
+            const htmlFetch = await safeFetch(arxivHtmlUrl, 'text/html,application/xhtml+xml');
+            if (htmlFetch.response.ok && htmlFetch.contentType.includes('text/html')) {
+              const convertedHtml = convertArxivLaTeXmlToMarkdown(htmlFetch.buffer.toString('utf-8'));
+              if (convertedHtml && convertedHtml.markdown.length >= 400) {
+                const htmlAlphaLen = convertedHtml.markdown.replace(/[^a-zA-Z0-9À-ÿ]/g, '').length;
+                const pdfAlphaLen = parsed.rawMarkdown.replace(/[^a-zA-Z0-9À-ÿ]/g, '').length;
+                const coverageOk = pdfAlphaLen < 200 || htmlAlphaLen >= pdfAlphaLen * 0.92;
+                // Anti-regression guard: never replace native PDF Markdown if arXiv HTML drops GFM tables
+                const nativeGfmTableCount = (parsed.rawMarkdown.match(/^\|[\s:-]+(?:\|[\s:-]+)+\|\s*$/gm) || []).length;
+                const tablesOk = convertedHtml.tableCount >= nativeGfmTableCount;
+                if (coverageOk && tablesOk) {
+                  finalRawText = convertedHtml.markdown;
+                  finalRawMarkdown = convertedHtml.markdown;
+                  finalMarkdownSource = 'arxiv_html';
+                  finalDiagnostics = {
+                    ...finalDiagnostics,
+                    localEngine: 'arxiv_html',
+                    formulaCount: Math.max(finalDiagnostics.formulaCount || 0, convertedHtml.formulaCount),
+                    invalidFormulaCount: convertedHtml.invalidFormulaCount,
+                  };
+                }
+              }
+            }
+          } catch {
+            // arXiv HTML5 unavailable or 404: keep native PDF Markdown transparently
+          }
+        }
+      }
+
+      const visualCount = finalDiagnostics.visualPagesDetected?.length ?? 0;
       const statusNote =
-        parsed.diagnostics.integrityStatus === 'corrupted_encoding'
-          ? `PDF original salvo (${parsed.diagnostics.pageCount} pág). Detectados ${parsed.diagnostics.corruptedGlyphPct}% de glifos com codificação customizada — páginas sinalizadas para recuperação automática via IA.`
-          : parsed.diagnostics.integrityStatus === 'scanned_or_empty'
-          ? `PDF original salvo (${parsed.diagnostics.pageCount} pág), aparentemente escaneado sem camada de texto — páginas sinalizadas para leitura multimodal via IA.`
+        finalMarkdownSource === 'arxiv_html'
+          ? `PDF original + LaTeX oficial via arXiv HTML5 (${finalDiagnostics.pageCount} pág · ${finalRawMarkdown.length.toLocaleString('en-US')} chars · ${finalDiagnostics.formulaCount || 0} fórmulas · 0 tokens).`
+          : finalDiagnostics.integrityStatus === 'corrupted_encoding'
+          ? `PDF original salvo (${finalDiagnostics.pageCount} pág). Detectados ${finalDiagnostics.corruptedGlyphPct}% de glifos com codificação customizada — páginas sinalizadas para recuperação automática via IA.`
+          : finalDiagnostics.integrityStatus === 'scanned_or_empty'
+          ? `PDF original salvo (${finalDiagnostics.pageCount} pág), aparentemente escaneado sem camada de texto — páginas sinalizadas para leitura multimodal via IA.`
           : visualCount > 0
-          ? `PDF original + Markdown (.md) local (${parsed.diagnostics.pageCount} pág · ${visualCount} pág(s) com figuras/tabelas/fórmulas detectadas para refino seletivo com IA).`
-          : `PDF original + Markdown (.md) estrutural gerados localmente (${parsed.diagnostics.pageCount} pág · ${parsed.rawMarkdownLength.toLocaleString('en-US')} chars · ${parsed.diagnostics.charCoveragePct}% íntegro · 0 tokens).`;
+          ? `PDF original + Markdown (.md) local (${finalDiagnostics.pageCount} pág · ${visualCount} pág(s) com figuras/tabelas/fórmulas detectadas para refino seletivo com IA).`
+          : `PDF original + Markdown (.md) estrutural gerados localmente (${finalDiagnostics.pageCount} pág · ${finalRawMarkdown.length.toLocaleString('en-US')} chars · ${finalDiagnostics.charCoveragePct}% íntegro · 0 tokens).`;
 
       const inlineBase64 =
         buffer.byteLength <= INLINE_PDF_BASE64_MAX_BYTES
@@ -2722,16 +3068,13 @@ async function tryFetchRawDocument(
         pdfBuffer: buffer,
         pdfFilename: makeSafePdfFilename(ctx.expectedTitle, finalUrl),
         pdfSizeBytes: buffer.byteLength,
-        rawText: parsed.rawText,
-        rawTextLength: parsed.rawTextLength,
-        rawMarkdown: parsed.rawMarkdown,
-        rawMarkdownLength: parsed.rawMarkdownLength,
-        pageMarkdowns: parsed.pageMarkdowns,
-        markdownSource: parsed.markdownSource,
-        diagnostics: {
-          ...parsed.diagnostics,
-          identityMatchScore: identity.score,
-        },
+        rawText: finalRawText,
+        rawTextLength: finalRawText.length,
+        rawMarkdown: finalRawMarkdown,
+        rawMarkdownLength: finalRawMarkdown.length,
+        pageMarkdowns: finalPageMarkdowns,
+        markdownSource: finalMarkdownSource,
+        diagnostics: finalDiagnostics,
         note: statusNote,
       };
     }
