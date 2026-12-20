@@ -18,6 +18,9 @@ import {
 } from '../data/validationDefaults';
 import { sanitizeExternalHref } from './sheetParser';
 import { isStructuredTetradTemplate } from './projectDb';
+import { escapeMarkdownTableCell } from './markdownTableEscape.ts';
+
+export { escapeMarkdownTableCell };
 
 const SCOPE_LABELS: Record<DiscussionScope, string> = {
   broader_discussion: 'Broader Discussion',
@@ -371,7 +374,7 @@ export function generateSynthesisMarkdown(
     lines.push(`| ID | Row | Title | Year | Citations | Coherence | Score |`);
     lines.push(`| --- | --- | --- | --- | --- | --- | --- |`);
     for (const a of scoredArticles.slice(0, 30)) {
-      const safeTitle = a.title.replace(/\|/g, '\\|').slice(0, 90);
+      const safeTitle = escapeMarkdownTableCell(a.title, 90);
       lines.push(
         `| ${a.id} | ${a.rowIndex} | ${safeTitle} | ${a.year || '—'} | ${
           typeof a.citationCount === 'number' ? a.citationCount : '—'
@@ -406,14 +409,14 @@ export function generateSynthesisMarkdown(
 
         if (view.kind === 'table' && view.columns && view.tableEntries) {
           lines.push(
-            `| Article | ${view.columns.map((c) => c.label.replace(/\|/g, '\\|')).join(' | ')} |`
+            `| Article | ${view.columns.map((c) => escapeMarkdownTableCell(c.label)).join(' | ')} |`
           );
           lines.push(`| --- | ${view.columns.map(() => '---').join(' | ')} |`);
           for (const row of view.tableEntries) {
             const cells =
               row.decision === 'pending' && row.proposedCells ? row.proposedCells : row.cells;
-            const vals = view.columns.map((c) => (cells[c.id] || '—').replace(/\|/g, '\\|'));
-            lines.push(`| **${row.code}** ${row.title.replace(/\|/g, '\\|').slice(0, 60)} | ${vals.join(' | ')} |`);
+            const vals = view.columns.map((c) => escapeMarkdownTableCell(cells[c.id] || '—'));
+            lines.push(`| **${row.code}** ${escapeMarkdownTableCell(row.title, 60)} | ${vals.join(' | ')} |`);
           }
           lines.push('');
         } else if (view.kind === 'board' && view.buckets && view.boardEntries) {
@@ -571,17 +574,17 @@ export function generateSynthesisMarkdown(
           row.decision === 'accepted' ||
           row.decision === 'edited' ||
           (row.decision === 'pending' && Boolean(row.proposedChallenge || row.proposedOpportunity));
-        const source = (row.tetradSource || '—').replace(/\|/g, '\\|');
-        const challenge = (
+        const source = escapeMarkdownTableCell(row.tetradSource || '—');
+        const challenge = escapeMarkdownTableCell(
           (useProposed ? row.proposedChallenge : row.originalChallenge) ||
-          row.originalChallenge ||
-          '—'
-        ).replace(/\|/g, '\\|');
-        const opportunity = (
+            row.originalChallenge ||
+            '—'
+        );
+        const opportunity = escapeMarkdownTableCell(
           (useProposed ? row.proposedOpportunity : row.originalOpportunity) ||
-          row.originalOpportunity ||
-          '—'
-        ).replace(/\|/g, '\\|');
+            row.originalOpportunity ||
+            '—'
+        );
         lines.push(`| **${row.code}. ${row.form}** | ${source} | ${challenge} | ${opportunity} |`);
       }
       lines.push('');

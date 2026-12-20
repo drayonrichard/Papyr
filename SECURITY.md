@@ -41,6 +41,7 @@ All outbound article scraping, PDF downloads, and public Google Sheets fetches p
 | Setting | Default | What it allows | What stays blocked |
 | :--- | :--- | :--- | :--- |
 | `PAPYR_ALLOW_NONSTANDARD_PORTS` | `false` (lock active) | When set to `true` in `.env` (server restart required), allows non-standard ports (1–65535) on **public** hosts (e.g., institutional repositories on `:8080`). | Private IPs, loopback, link-local/cloud metadata, `localhost`, `*.internal`, non-HTTP(S) schemes, and embedded credentials remain blocked. |
+| `PAPYR_DOCLING_MODELS_ROOT` | User home directory (`os.homedir()`) | Overrides the trusted root directory allowed when importing offline IBM Docling weights (`modelsSource`). | UNC network shares (`\\server\share`), symbolic-link escapes, and paths outside the configured root remain blocked. |
 
 The port lock is intentionally **not** exposed in the UI or any HTTP endpoint so that an untrusted request cannot weaken server-side network restrictions.
 
